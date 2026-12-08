@@ -30,8 +30,21 @@ type Tab = 'control' | 'room' | 'setup' | 'settings';
 type MobilePane = Tab | '3d';
 type SetupStep = 'cameras' | 'calibration';
 
+interface RoomEntry {
+  room: RoomConfig;
+  version: number;
+}
+
+function makeShortId(prefix: string): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  return `${prefix}-${rand}`;
+}
+
 export function App() {
-  const [rooms, setRooms] = useState<RoomConfig[]>([]);
+  const [rooms, setRooms] = useState<RoomEntry[]>([]);
   const [activeRoom, setActiveRoom] = useState<RoomConfig | null>(null);
   const [roomVersion, setRoomVersion] = useState(1);
   const [tab, setTab] = useState<Tab>('control');
@@ -43,8 +56,9 @@ export function App() {
   const [calibrations, setCalibrations] = useState<CalibrationProfile[]>([]);
   const [haLights, setHaLights] = useState<HaLightOption[]>([]);
   const [manualEntityMode, setManualEntityMode] = useState<Record<string, boolean>>({});
-  const [saveStatus, setSaveStatus] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<{ text: string; isError: boolean } | null>(null);
   const [apiOnline, setApiOnline] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
 
   const [boardSpec, setBoardSpec] = useState<CharucoBoardSpec>(() => {
     try {
@@ -97,25 +111,62 @@ export function App() {
   const [liveTelemetry, setLiveTelemetry] = useState<TelemetryFrame | null>(null);
   const [replayFrame, setReplayFrame] = useState<TelemetryFrame | null>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
+  const saveSeqRef = useRef(0);
+  const activeRoomRef = useRef<RoomConfig | null>(null);
+  activeRoomRef.current = activeRoom;
+  const wsRef = useRef<WebSocket | null>(null);
+  const inferenceRef = useRef(inferenceEnabled);
+  inferenceRef.current = inferenceEnabled;
+  const clapGatedRef = useRef(clapGated);
+  clapGatedRef.current = clapGated;
 
-  const scheduleAutoSave = (nextRoom: RoomConfig) => {
+  const upsertRoomEntry = (entry: RoomEntry) => {
+    setRooms((prev) => {
+      const idx = prev.findIndex((r) => r.room.roomId === entry.room.roomId);
+      if (idx === -1) return [...prev, entry];
+      return prev.map((r, i) => (i === idx ? entry : r));
+    });
+  };
+
+  const cancelPendingAutoSave = () => {
     if (autoSaveTimerRef.current !== null) {
       window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
     }
+  };
+
+  useEffect(() => () => cancelPendingAutoSave(), []);
+
+  const scheduleAutoSave = (nextRoom: RoomConfig) => {
+    cancelPendingAutoSave();
+    const seq = ++saveSeqRef.current;
+    const targetRoomId = nextRoom.roomId;
     autoSaveTimerRef.current = window.setTimeout(async () => {
+      autoSaveTimerRef.current = null;
       try {
-        const res = await fetch(`/api/rooms/${encodeURIComponent(nextRoom.roomId)}`, {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(targetRoomId)}`, {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(nextRoom),
         });
-        if (!res.ok) return;
         const data = await res.json();
-        setRoomVersion(data.version);
-        setRooms((prev) => [...prev.filter((r) => r.roomId !== data.room.roomId), data.room]);
-        setSaveStatus(`Saved v${data.version}`);
-      } catch {
-        // Ignore transient network errors during drag
+        if (seq !== saveSeqRef.current) return;
+        if (!res.ok) {
+          setSaveStatus({
+            text: `Auto-save validation error: ${JSON.stringify(data.error ?? data)}`,
+            isError: true,
+          });
+          return;
+        }
+        upsertRoomEntry({ room: data.room, version: data.version });
+        if (activeRoomRef.current?.roomId === targetRoomId) {
+          setRoomVersion(data.version);
+          setSaveStatus({ text: `Saved v${data.version}`, isError: false });
+        }
+      } catch (err) {
+        if (seq === saveSeqRef.current) {
+          setSaveStatus({ text: `Auto-save failed: ${String(err)}`, isError: true });
+        }
       }
     }, 300);
   };
@@ -132,39 +183,49 @@ export function App() {
     }
   };
 
-  const loadRooms = async () => {
+  const loadRooms = async (syncActiveRoom = false) => {
+    setBootError(null);
     try {
       const rRes = await fetch('/api/rooms');
       if (rRes.ok) {
         setApiOnline(true);
         const data = await rRes.json();
-        const loaded = (data.rooms as Array<{ room: RoomConfig; version: number }>) ?? [];
-        setRooms(loaded.map((x) => x.room));
-        if (loaded.length > 0 && !activeRoom) {
-          const firstRoom = loaded[0].room;
+        const loaded = (data.rooms as RoomEntry[]) ?? [];
+        setRooms(loaded);
+        if (loaded.length > 0 && !activeRoomRef.current) {
+          const first = loaded[0];
           const preferredCam =
-            firstRoom.cameras.find((c) => c.sourceType !== 'simulated') ?? firstRoom.cameras[0];
-          setActiveRoom(firstRoom);
-          setRoomVersion(loaded[0].version);
+            first.room.cameras.find((c) => c.sourceType !== 'simulated') ?? first.room.cameras[0];
+          setActiveRoom(first.room);
+          setRoomVersion(first.version);
           setSelectedCameraId(preferredCam?.id ?? null);
           setSelectedLightId(null);
+        } else if (syncActiveRoom && activeRoomRef.current) {
+          const updated = loaded.find((x) => x.room.roomId === activeRoomRef.current?.roomId);
+          if (updated) {
+            setActiveRoom(updated.room);
+            setRoomVersion(updated.version);
+          }
         }
       } else {
         setApiOnline(false);
+        setBootError(`API returned HTTP ${rRes.status}`);
       }
-      fetch('/api/health')
-        .then((hRes) => setApiOnline(hRes.ok))
-        .catch(() => {});
-    } catch {
+    } catch (err) {
       setApiOnline(false);
+      setBootError(`Cannot reach SmartLytze API (${String(err)})`);
     }
   };
 
   const loadCalibrations = async (roomId: string) => {
-    const res = await fetch(`/api/calibrations?roomId=${encodeURIComponent(roomId)}`);
-    if (res.ok) {
-      const data = await res.json();
-      setCalibrations(data.calibrations ?? []);
+    try {
+      const res = await fetch(`/api/calibrations?roomId=${encodeURIComponent(roomId)}`);
+      if (res.ok) {
+        const data = await res.json();
+        setCalibrations(data.calibrations ?? []);
+      }
+    } catch {
+      // Ignore transient error
     }
   };
 
@@ -179,56 +240,117 @@ export function App() {
     }
   }, [activeRoom?.roomId]);
 
+  // Persistent telemetry WebSocket with exponential-backoff reconnection
+  const activeRoomId = activeRoom?.roomId ?? null;
+  const fallbackCamId = activeRoom?.cameras[0]?.id ?? null;
+  const effectiveCamId = selectedCameraId ?? fallbackCamId ?? 'cam-sim-1';
+
   useEffect(() => {
-    if (!activeRoom) return;
-    const camId = selectedCameraId ?? activeRoom.cameras[0]?.id ?? 'cam-sim-1';
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(
-      `${proto}//${window.location.host}/ws/telemetry?roomId=${encodeURIComponent(activeRoom.roomId)}&cameraId=${encodeURIComponent(camId)}&inference=${inferenceEnabled ? '1' : '0'}&clapGated=${clapGated ? '1' : '0'}`,
-    );
-    ws.onmessage = (evt) => {
-      try {
-        setLiveTelemetry(JSON.parse(evt.data) as TelemetryFrame);
-      } catch {
-        // Ignore malformed frame
+    if (!activeRoomId) return;
+    setLiveTelemetry(null);
+    let closed = false;
+    let retryMs = 1000;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(
+        `${proto}//${window.location.host}/ws/telemetry?roomId=${encodeURIComponent(activeRoomId)}&cameraId=${encodeURIComponent(effectiveCamId)}&inference=${inferenceRef.current ? '1' : '0'}&clapGated=${clapGatedRef.current ? '1' : '0'}`,
+      );
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        retryMs = 1000;
+        setApiOnline(true);
+      };
+      ws.onmessage = (evt) => {
+        try {
+          setLiveTelemetry(JSON.parse(evt.data) as TelemetryFrame);
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+      ws.onerror = () => {
+        ws.close();
+      };
+      ws.onclose = () => {
+        if (wsRef.current === ws) wsRef.current = null;
+        if (!closed) {
+          reconnectTimer = window.setTimeout(connect, retryMs);
+          retryMs = Math.min(retryMs * 2, 10000);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
       }
     };
-    return () => ws.close();
-  }, [activeRoom?.roomId, selectedCameraId, inferenceEnabled, clapGated]);
+  }, [activeRoomId, effectiveCamId]);
 
-  const updateRoom = (patch: Partial<RoomConfig>) => {
-    setActiveRoom((prev) => {
-      if (!prev) return prev;
-      const nextRoom: RoomConfig = { ...prev, ...patch };
-      scheduleAutoSave(nextRoom);
-      return nextRoom;
-    });
+  // Send live inference/clapGated toggles over the open socket without tearing down WS
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ inferenceEnabled, clapGated }));
+    }
+  }, [inferenceEnabled, clapGated]);
+
+  const mutateActiveRoom = (updater: (prev: RoomConfig) => RoomConfig) => {
+    const current = activeRoomRef.current;
+    if (!current) return;
+    const nextRoom = updater(current);
+    activeRoomRef.current = nextRoom;
+    setActiveRoom(nextRoom);
+    scheduleAutoSave(nextRoom);
   };
 
-  const saveRoomNow = async (roomToSave: RoomConfig) => {
+  const updateRoom = (patch: Partial<RoomConfig>) => {
+    mutateActiveRoom((prev) => ({ ...prev, ...patch }));
+  };
+
+  const saveRoomNow = async (roomToSave: RoomConfig): Promise<boolean> => {
+    cancelPendingAutoSave();
+    const seq = ++saveSeqRef.current;
     setSaveStatus(null);
-    const res = await fetch(`/api/rooms/${encodeURIComponent(roomToSave.roomId)}`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(roomToSave),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setSaveStatus(`Validation error: ${JSON.stringify(data.error)}`);
-      return;
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomToSave.roomId)}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(roomToSave),
+      });
+      const data = await res.json();
+      if (seq !== saveSeqRef.current) return false;
+      if (!res.ok) {
+        setSaveStatus({
+          text: `Validation error: ${JSON.stringify(data.error ?? data)}`,
+          isError: true,
+        });
+        return false;
+      }
+      setActiveRoom(data.room);
+      setRoomVersion(data.version);
+      upsertRoomEntry({ room: data.room, version: data.version });
+      setSaveStatus({ text: `Saved v${data.version}`, isError: false });
+      return true;
+    } catch (err) {
+      setSaveStatus({ text: `Save failed: ${String(err)}`, isError: true });
+      return false;
     }
-    setActiveRoom(data.room);
-    setRoomVersion(data.version);
-    setRooms((prev) => [...prev.filter((r) => r.roomId !== data.room.roomId), data.room]);
-    setSaveStatus(`Saved v${data.version}`);
   };
 
   const addNewRoom = async () => {
-    const id = `room-${Date.now().toString().slice(-4)}`;
+    const id = makeShortId('room');
     const newRoom: RoomConfig = {
       schemaVersion: 1,
       roomId: id,
-      name: `New Room (${id})`,
+      name: `New Room (${id.slice(-4)})`,
       units: 'm',
       axes: 'right-handed-z-up',
       dimensions: [4.2, 3.6, 2.45],
@@ -237,7 +359,7 @@ export function App() {
           id: `cam-${id}`,
           name: 'Simulated Camera',
           sourceType: 'simulated',
-          streamSecretRef: `cam-${id}`,
+          streamSecretRef: `${id}:cam-${id}`,
           hasSecret: true,
           calibrationId: null,
           audioTriggerEnabled: false,
@@ -251,27 +373,29 @@ export function App() {
       clapAction: 'toggle',
       dryRun: true,
     };
-    await saveRoomNow(newRoom);
-    setActiveRoom(newRoom);
-    setSelectedCameraId(newRoom.cameras[0].id);
-    setSelectedLightId(null);
+    const ok = await saveRoomNow(newRoom);
+    if (ok) {
+      setSelectedCameraId(newRoom.cameras[0].id);
+      setSelectedLightId(null);
+    }
   };
 
   const addLight = () => {
-    if (!activeRoom) return;
-    const id = `light-${Date.now().toString().slice(-4)}`;
+    const current = activeRoomRef.current;
+    if (!current) return;
+    const id = makeShortId('light');
     const defaultEntity =
       haLights[0]?.entityId ??
-      `light.${activeRoom.roomId.replace(/-/g, '_')}_${activeRoom.lights.length + 1}`;
+      `light.${current.roomId.replace(/-/g, '_')}_${current.lights.length + 1}`;
     const nextLight: LightFixture = {
       id,
-      name: `Light ${activeRoom.lights.length + 1}`,
+      name: `Light ${current.lights.length + 1}`,
       entityId: defaultEntity,
       shape: 'sphere',
       center: [
-        Number((activeRoom.dimensions[0] / 2).toFixed(2)),
-        Number((activeRoom.dimensions[1] / 2).toFixed(2)),
-        Number((activeRoom.dimensions[2] - 0.1).toFixed(2)),
+        Number((current.dimensions[0] / 2).toFixed(2)),
+        Number((current.dimensions[1] / 2).toFixed(2)),
+        Number((current.dimensions[2] - 0.1).toFixed(2)),
       ],
       radius: 0.22,
       size: [0.45, 0.35, 0.2],
@@ -279,35 +403,30 @@ export function App() {
       actionOverride: null,
       clapCountOverride: null,
     };
-    const nextRoom: RoomConfig = { ...activeRoom, lights: [...activeRoom.lights, nextLight] };
-    setActiveRoom(nextRoom);
+    mutateActiveRoom((prev) => ({ ...prev, lights: [...prev.lights, nextLight] }));
     setSelectedLightId(id);
-    scheduleAutoSave(nextRoom);
   };
 
-  const updateLight = (id: string, patch: Partial<LightFixture>) => {
-    setActiveRoom((prev) => {
-      if (!prev) return prev;
-      const nextRoom: RoomConfig = {
-        ...prev,
-        lights: prev.lights.map((l) => (l.id === id ? { ...l, ...patch } : l)),
-      };
-      scheduleAutoSave(nextRoom);
-      return nextRoom;
-    });
+  const updateLight = (id: string, patchOrFn: Partial<LightFixture> | ((prev: LightFixture) => LightFixture)) => {
+    mutateActiveRoom((prev) => ({
+      ...prev,
+      lights: prev.lights.map((l) =>
+        l.id === id
+          ? typeof patchOrFn === 'function'
+            ? patchOrFn(l)
+            : { ...l, ...patchOrFn }
+          : l,
+      ),
+    }));
   };
 
-  const deleteLight = (id: string) => {
-    setActiveRoom((prev) => {
-      if (!prev) return prev;
-      const nextRoom: RoomConfig = {
-        ...prev,
-        lights: prev.lights.filter((l) => l.id !== id),
-      };
-      scheduleAutoSave(nextRoom);
-      return nextRoom;
-    });
-    setSelectedLightId((prev) => (prev === id ? null : prev));
+  const deleteLight = (light: LightFixture) => {
+    if (!window.confirm(`Delete light "${light.name}" (${light.entityId})?`)) return;
+    mutateActiveRoom((prev) => ({
+      ...prev,
+      lights: prev.lights.filter((l) => l.id !== light.id),
+    }));
+    setSelectedLightId((prev) => (prev === light.id ? null : prev));
   };
 
   const handleMoveLight = (id: string, newCenter: Vec3) => {
@@ -332,26 +451,58 @@ export function App() {
   const importRoomJson = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    const res = await fetch('/api/rooms/import', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: text,
-    });
-    if (res.ok) {
+    try {
+      const text = await file.text();
+      JSON.parse(text); // Validate JSON before sending
+      const res = await fetch('/api/rooms/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: text,
+      });
       const data = await res.json();
-      setActiveRoom(data.room);
+      if (!res.ok) {
+        setSaveStatus({
+          text: `Import failed: ${JSON.stringify(data.error ?? data)}`,
+          isError: true,
+        });
+        return;
+      }
+      cancelPendingAutoSave();
+      const imported = data.room as RoomConfig;
+      const prefCam =
+        imported.cameras.find((c) => c.sourceType !== 'simulated') ?? imported.cameras[0];
+      setActiveRoom(imported);
       setRoomVersion(data.version);
+      setSelectedCameraId(prefCam?.id ?? null);
       setSelectedLightId(null);
-      await loadRooms();
+      upsertRoomEntry({ room: imported, version: data.version });
+      setSaveStatus({ text: `Imported "${imported.name}" (v${data.version})`, isError: false });
+    } catch (err) {
+      setSaveStatus({ text: `Invalid room JSON: ${String(err)}`, isError: true });
+    } finally {
+      e.target.value = '';
     }
-    e.target.value = '';
   };
 
   if (!activeRoom) {
     return (
-      <div className="app-shell" style={{ alignItems: 'center', justifyContent: 'center' }}>
-        <div className="card">Connecting to SmartLytze API...</div>
+      <div className="app-shell" style={{ alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+        <div className="card" style={{ maxWidth: 420, width: '100%' }}>
+          <div className="card-title">
+            <span>{bootError ? 'Unable to Connect to SmartLytze API' : 'Connecting to SmartLytze API...'}</span>
+          </div>
+          {bootError && (
+            <>
+              <div className="pill err">{bootError}</div>
+              <div className="muted">
+                Ensure <code>npm run dev:api</code> is running, then click Retry.
+              </div>
+              <button className="btn primary" onClick={() => void loadRooms()}>
+                Retry Connection
+              </button>
+            </>
+          )}
+        </div>
       </div>
     );
   }
@@ -372,7 +523,7 @@ export function App() {
     <div className={`app-shell mobile-pane-${mobilePane}`}>
       <header className="topbar">
         <div className="brand">
-          <span className="brand-dot" />
+          <span className={`brand-dot ${apiOnline ? '' : 'offline'}`} />
           <span className="brand-title">SmartLytze</span>
           <span className={`pill ${apiOnline ? 'ok' : 'err'} api-pill`}>
             {apiOnline ? `Ready • v${roomVersion}` : 'Offline'}
@@ -384,17 +535,21 @@ export function App() {
             className="room-select"
             value={activeRoom.roomId}
             onChange={(e) => {
-              const found = rooms.find((r) => r.roomId === e.target.value);
+              const found = rooms.find((r) => r.room.roomId === e.target.value);
               if (found) {
+                cancelPendingAutoSave();
                 const prefCam =
-                  found.cameras.find((c) => c.sourceType !== 'simulated') ?? found.cameras[0];
-                setActiveRoom(found);
+                  found.room.cameras.find((c) => c.sourceType !== 'simulated') ??
+                  found.room.cameras[0];
+                setActiveRoom(found.room);
+                setRoomVersion(found.version);
                 setSelectedCameraId(prefCam?.id ?? null);
                 setSelectedLightId(null);
+                setSaveStatus(null);
               }
             }}
           >
-            {rooms.map((r) => (
+            {rooms.map(({ room: r }) => (
               <option key={r.roomId} value={r.roomId}>
                 {r.name} ({r.dimensions.join('×')}m)
               </option>
@@ -438,6 +593,7 @@ export function App() {
           <RoomViewport3D
             room={activeRoom}
             selectedLightId={selectedLightId}
+            selectedCameraId={selectedCameraId}
             onSelectLight={setSelectedLightId}
             onMoveLight={handleMoveLight}
             onResizeLight={handleResizeLight}
@@ -478,20 +634,27 @@ export function App() {
                   the same Home Assistant ID.
                 </div>
 
+                {activeRoom.lights.length === 0 && (
+                  <div className="muted">No lights in this room yet. Click Add Light to place your first fixture.</div>
+                )}
+
                 {activeRoom.lights.map((light) => {
                   const sharedCount = entityCounts.get(light.entityId) ?? 1;
                   return (
                     <div
                       key={light.id}
                       className={`list-item ${selectedLightId === light.id ? 'selected' : ''}`}
+                      style={light.enabled ? undefined : { opacity: 0.6 }}
                       onClick={() =>
                         setSelectedLightId((prev) => (prev === light.id ? null : light.id))
                       }
                     >
                       <div className="row" style={{ minWidth: 0, flex: 1 }}>
-                        <Lightbulb size={15} color="#facc15" style={{ flexShrink: 0 }} />
+                        <Lightbulb size={15} color={light.enabled ? '#facc15' : '#64748b'} style={{ flexShrink: 0 }} />
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 600, fontSize: 13 }}>{light.name}</div>
+                          <div style={{ fontWeight: 600, fontSize: 13 }}>
+                            {light.name} {!light.enabled && <span className="muted">(disabled)</span>}
+                          </div>
                           <div className="muted mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             {light.entityId}
                             {sharedCount > 1 ? ` (shared ×${sharedCount})` : ''}
@@ -503,9 +666,10 @@ export function App() {
                       <button
                         className="btn danger"
                         style={{ flexShrink: 0 }}
+                        title={`Delete ${light.name}`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          deleteLight(light.id);
+                          deleteLight(light);
                         }}
                       >
                         <Trash2 size={14} />
@@ -523,9 +687,19 @@ export function App() {
                     <div className="card" style={{ background: 'var(--panel-alt)' }}>
                       <div className="card-title">
                         <span>Editing: {selectedLight.name}</span>
-                        <button className="btn" onClick={() => setSelectedLightId(null)}>
-                          Done
-                        </button>
+                        <div className="row">
+                          <button
+                            className={`btn ${selectedLight.enabled ? '' : 'warn'}`}
+                            onClick={() =>
+                              updateLight(selectedLight.id, { enabled: !selectedLight.enabled })
+                            }
+                          >
+                            {selectedLight.enabled ? 'Enabled' : 'Disabled'}
+                          </button>
+                          <button className="btn" onClick={() => setSelectedLightId(null)}>
+                            Done
+                          </button>
+                        </div>
                       </div>
 
                       <label className="field">
@@ -627,8 +801,9 @@ export function App() {
                               accentColor="#ef4444"
                               value={boxSize[0]}
                               onChange={(val) =>
-                                updateLight(selectedLight.id, {
-                                  size: [val, boxSize[1], boxSize[2]],
+                                updateLight(selectedLight.id, (prev) => {
+                                  const sz = prev.size ?? [0.45, 0.35, 0.2];
+                                  return { ...prev, size: [val, sz[1], sz[2]] };
                                 })
                               }
                             />
@@ -642,8 +817,9 @@ export function App() {
                               accentColor="#22c55e"
                               value={boxSize[1]}
                               onChange={(val) =>
-                                updateLight(selectedLight.id, {
-                                  size: [boxSize[0], val, boxSize[2]],
+                                updateLight(selectedLight.id, (prev) => {
+                                  const sz = prev.size ?? [0.45, 0.35, 0.2];
+                                  return { ...prev, size: [sz[0], val, sz[2]] };
                                 })
                               }
                             />
@@ -657,8 +833,9 @@ export function App() {
                               accentColor="#3b82f6"
                               value={boxSize[2]}
                               onChange={(val) =>
-                                updateLight(selectedLight.id, {
-                                  size: [boxSize[0], boxSize[1], val],
+                                updateLight(selectedLight.id, (prev) => {
+                                  const sz = prev.size ?? [0.45, 0.35, 0.2];
+                                  return { ...prev, size: [sz[0], sz[1], val] };
                                 })
                               }
                             />
@@ -674,9 +851,10 @@ export function App() {
                             accentColor="#ef4444"
                             value={selectedLight.center[0]}
                             onChange={(val) =>
-                              updateLight(selectedLight.id, {
-                                center: [val, selectedLight.center[1], selectedLight.center[2]],
-                              })
+                              updateLight(selectedLight.id, (prev) => ({
+                                ...prev,
+                                center: [val, prev.center[1], prev.center[2]],
+                              }))
                             }
                           />
                         </label>
@@ -687,9 +865,10 @@ export function App() {
                             accentColor="#22c55e"
                             value={selectedLight.center[1]}
                             onChange={(val) =>
-                              updateLight(selectedLight.id, {
-                                center: [selectedLight.center[0], val, selectedLight.center[2]],
-                              })
+                              updateLight(selectedLight.id, (prev) => ({
+                                ...prev,
+                                center: [prev.center[0], val, prev.center[2]],
+                              }))
                             }
                           />
                         </label>
@@ -700,9 +879,10 @@ export function App() {
                             accentColor="#3b82f6"
                             value={selectedLight.center[2]}
                             onChange={(val) =>
-                              updateLight(selectedLight.id, {
-                                center: [selectedLight.center[0], selectedLight.center[1], val],
-                              })
+                              updateLight(selectedLight.id, (prev) => ({
+                                ...prev,
+                                center: [prev.center[0], prev.center[1], val],
+                              }))
                             }
                           />
                         </label>
@@ -799,9 +979,10 @@ export function App() {
                       accentColor="#ef4444"
                       value={activeRoom.dimensions[0]}
                       onChange={(val) =>
-                        updateRoom({
-                          dimensions: [val, activeRoom.dimensions[1], activeRoom.dimensions[2]],
-                        })
+                        mutateActiveRoom((prev) => ({
+                          ...prev,
+                          dimensions: [val, prev.dimensions[1], prev.dimensions[2]],
+                        }))
                       }
                     />
                   </label>
@@ -814,9 +995,10 @@ export function App() {
                       accentColor="#22c55e"
                       value={activeRoom.dimensions[1]}
                       onChange={(val) =>
-                        updateRoom({
-                          dimensions: [activeRoom.dimensions[0], val, activeRoom.dimensions[2]],
-                        })
+                        mutateActiveRoom((prev) => ({
+                          ...prev,
+                          dimensions: [prev.dimensions[0], val, prev.dimensions[2]],
+                        }))
                       }
                     />
                   </label>
@@ -829,15 +1011,20 @@ export function App() {
                       accentColor="#3b82f6"
                       value={activeRoom.dimensions[2]}
                       onChange={(val) =>
-                        updateRoom({
-                          dimensions: [activeRoom.dimensions[0], activeRoom.dimensions[1], val],
-                        })
+                        mutateActiveRoom((prev) => ({
+                          ...prev,
+                          dimensions: [prev.dimensions[0], prev.dimensions[1], val],
+                        }))
                       }
                     />
                   </label>
                 </div>
 
-                {saveStatus && <div className="pill ok">{saveStatus}</div>}
+                {saveStatus && (
+                  <div className={`pill ${saveStatus.isError ? 'err' : 'ok'}`}>
+                    {saveStatus.text}
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -866,7 +1053,17 @@ export function App() {
                   room={activeRoom}
                   selectedCameraId={selectedCameraId}
                   onSelectCamera={setSelectedCameraId}
-                  onRoomUpdated={(updated) => setActiveRoom(updated)}
+                  onRoomUpdated={(updated) => {
+                    setActiveRoom(updated);
+                    upsertRoomEntry({ room: updated, version: roomVersion + 1 });
+                    setRoomVersion((v) => v + 1);
+                    if (
+                      selectedCameraId &&
+                      !updated.cameras.some((c) => c.id === selectedCameraId)
+                    ) {
+                      setSelectedCameraId(updated.cameras[0]?.id ?? null);
+                    }
+                  }}
                 />
               ) : (
                 <CalibrationWizard
@@ -877,7 +1074,10 @@ export function App() {
                   onChangeBoardSpec={setBoardSpec}
                   wallPlacement={wallPlacement}
                   onChangeWallPlacement={setWallPlacement}
-                  onCalibrationsUpdated={() => void loadCalibrations(activeRoom.roomId)}
+                  onCalibrationsUpdated={() => {
+                    void loadCalibrations(activeRoom.roomId);
+                    void loadRooms(true);
+                  }}
                 />
               )}
             </>

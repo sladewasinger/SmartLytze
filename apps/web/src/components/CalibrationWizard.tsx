@@ -19,6 +19,7 @@ function buildCurvedQuadSvgPoints(
   quad: Array<[number, number]>,
   cal: CalibrationProfile | null,
 ): string {
+  if (quad.length < 4) return '';
   if (!cal || !cal.cameraMatrix || cal.distCoeffs.length < 4) {
     return quad.map(([x, y]) => `${x * 1000},${y * 1000}`).join(' ');
   }
@@ -29,6 +30,9 @@ function buildCurvedQuadSvgPoints(
   const cx = cal.cameraMatrix[0][2];
   const fy = cal.cameraMatrix[1][1];
   const cy = cal.cameraMatrix[1][2];
+  if (!Number.isFinite(fx) || !Number.isFinite(fy) || Math.abs(fx) < 1e-6 || Math.abs(fy) < 1e-6) {
+    return quad.map(([x, y]) => `${x * 1000},${y * 1000}`).join(' ');
+  }
   const k1 = cal.distCoeffs[0] ?? 0;
   const k2 = cal.distCoeffs[1] ?? 0;
   const p1 = cal.distCoeffs[2] ?? 0;
@@ -109,6 +113,13 @@ interface Props {
   onCalibrationsUpdated: () => void;
 }
 
+const DEFAULT_WALL_QUAD: Array<[number, number]> = [
+  [0.2, 0.2],
+  [0.8, 0.2],
+  [0.8, 0.8],
+  [0.2, 0.8],
+];
+
 export function CalibrationWizard({
   room,
   selectedCameraId,
@@ -127,14 +138,10 @@ export function CalibrationWizard({
   const [sampleErrors, setSampleErrors] = useState<Record<number, number>>({});
   const [extMethod, setExtMethod] = useState<'corners' | 'board'>('corners');
   const [snapUrl, setSnapUrl] = useState<string | null>(null);
+  const [snapError, setSnapError] = useState(false);
   const [snapSize, setSnapSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
   // Normalized [0..1] coords for [Top-Left, Top-Right, Bottom-Right, Bottom-Left]
-  const [wallQuad, setWallQuad] = useState<Array<[number, number]>>([
-    [0.2, 0.2],
-    [0.8, 0.2],
-    [0.8, 0.8],
-    [0.2, 0.8],
-  ]);
+  const [wallQuad, setWallQuad] = useState<Array<[number, number]>>(DEFAULT_WALL_QUAD);
   const [clickStepIdx, setClickStepIdx] = useState<number | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
   const svgOverlayRef = useRef<SVGSVGElement | null>(null);
@@ -147,12 +154,40 @@ export function CalibrationWizard({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const wallPlacementRef = useRef(wallPlacement);
+  wallPlacementRef.current = wallPlacement;
+  const onChangeWallPlacementRef = useRef(onChangeWallPlacement);
+  onChangeWallPlacementRef.current = onChangeWallPlacement;
+
   useEffect(() => {
-    if (!effectiveCalId) return;
-    let cancelled = false;
+    if (!lightboxImage) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setLightboxImage(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [lightboxImage]);
+
+  useEffect(() => {
+    // Reset all per-camera calibration state cleanly on camera switch
+    setSamples([]);
+    setSampleErrors({});
+    setSnapUrl(null);
+    setSnapError(false);
+    setWallQuad(DEFAULT_WALL_QUAD);
+    setClickStepIdx(null);
     setExtPreviewB64(null);
+    setExtPreviewUrl(null);
     setLastAttemptB64(null);
     setLightboxImage(null);
+    setMessage(null);
+    setError(null);
+
+    if (!effectiveCalId) return;
+    let cancelled = false;
 
     fetch(`/api/calibrations/${encodeURIComponent(effectiveCalId)}/assets`)
       .then((res) => (res.ok ? res.json() : null))
@@ -171,12 +206,19 @@ export function CalibrationWizard({
 
         setExtPreviewUrl(assets.extrinsicsPreviewUrl ?? null);
         setSnapUrl(assets.wallSnapshotUrl ?? null);
+        setSnapError(false);
 
         if (
           Array.isArray(assets.extrinsicsMeta?.wallQuad) &&
           assets.extrinsicsMeta.wallQuad.length === 4
         ) {
           setWallQuad(assets.extrinsicsMeta.wallQuad);
+        }
+        if (assets.extrinsicsMeta?.wall && assets.extrinsicsMeta.wall !== wallPlacementRef.current.wall) {
+          onChangeWallPlacementRef.current({
+            ...wallPlacementRef.current,
+            wall: assets.extrinsicsMeta.wall,
+          });
         }
         if (assets.extrinsicsMeta?.method === 'corners' || assets.extrinsicsMeta?.method === 'board') {
           setExtMethod(assets.extrinsicsMeta.method);
@@ -190,34 +232,6 @@ export function CalibrationWizard({
       cancelled = true;
     };
   }, [effectiveCalId]);
-
-  const [squareMmText, setSquareMmText] = useState(
-    String(Number((boardSpec.squareLengthM * 1000).toFixed(2))),
-  );
-  const [markerMmText, setMarkerMmText] = useState(
-    String(Number((boardSpec.markerLengthM * 1000).toFixed(2))),
-  );
-  const [wallOffsetMText, setWallOffsetMText] = useState(
-    String(Number(wallPlacement.wallOffsetM.toFixed(3))),
-  );
-
-  useEffect(() => {
-    const expectedSq = Number((boardSpec.squareLengthM * 1000).toFixed(2));
-    if (parseFloat(squareMmText) !== expectedSq) {
-      setSquareMmText(String(expectedSq));
-    }
-    const expectedMk = Number((boardSpec.markerLengthM * 1000).toFixed(2));
-    if (parseFloat(markerMmText) !== expectedMk) {
-      setMarkerMmText(String(expectedMk));
-    }
-  }, [boardSpec.squareLengthM, boardSpec.markerLengthM]);
-
-  useEffect(() => {
-    const expectedOff = Number(wallPlacement.wallOffsetM.toFixed(3));
-    if (parseFloat(wallOffsetMText) !== expectedOff) {
-      setWallOffsetMText(String(expectedOff));
-    }
-  }, [wallPlacement.wallOffsetM]);
 
   const boardPngUrl = `/api/charuco/board.png?squaresX=${boardSpec.squaresX}&squaresY=${boardSpec.squaresY}&squareLengthM=${boardSpec.squareLengthM}&markerLengthM=${boardSpec.markerLengthM}&dictionary=${boardSpec.dictionary}`;
 
@@ -285,14 +299,18 @@ export function CalibrationWizard({
 
   const handleUploadIntrinsics = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
-    if (!files || !activeCam) return;
+    if (!files || !activeCam || busy) return;
     setBusy(true);
     setError(null);
+    setMessage(null);
+    let detectedCount = 0;
+    const totalCount = files.length;
     try {
       for (const file of Array.from(files)) {
-        const b64 = await new Promise<string>((resolve) => {
+        const b64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
           reader.readAsDataURL(file);
         });
         const res = await fetch('/api/calibration/intrinsics/detect', {
@@ -307,6 +325,7 @@ export function CalibrationWizard({
         });
         const data = await res.json();
         if (res.ok && data.detected) {
+          detectedCount += 1;
           setSamples((prev) => [
             ...prev,
             {
@@ -325,6 +344,15 @@ export function CalibrationWizard({
           ]);
         }
       }
+      if (detectedCount === 0) {
+        setError(`None of the ${totalCount} uploaded photo(s) had >= 6 detectable ChArUco corners.`);
+      } else if (detectedCount < totalCount) {
+        setMessage(`Added ${detectedCount} of ${totalCount} uploaded photo(s) (others had < 6 corners).`);
+      } else {
+        setMessage(`Added all ${detectedCount} uploaded photo(s).`);
+      }
+    } catch (err) {
+      setError(`Upload failed: ${String(err)}`);
     } finally {
       setBusy(false);
       e.target.value = '';
@@ -437,6 +465,7 @@ export function CalibrationWizard({
   const handleGrabWallSnapshot = () => {
     if (!activeCam) return;
     setError(null);
+    setSnapError(false);
     setSnapUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/frame.jpg?overlay=none&t=${Date.now()}`);
   };
 
@@ -461,7 +490,7 @@ export function CalibrationWizard({
       return;
     }
 
-    // Otherwise grab the nearest handle within radius, or move nearest corner
+    // Otherwise grab the nearest handle within proximity radius so accidental taps don't teleport corners
     let bestIdx = 0;
     let bestDist = Infinity;
     wallQuad.forEach(([cx, cy], idx) => {
@@ -471,6 +500,7 @@ export function CalibrationWizard({
         bestIdx = idx;
       }
     });
+    if (bestDist > 0.12) return;
     setDraggingCorner(bestIdx);
     setWallQuad((prev) => prev.map((c, idx) => (idx === bestIdx ? pt : c)));
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
@@ -526,12 +556,22 @@ export function CalibrationWizard({
 
   const handleMarkStale = async () => {
     if (!activeCal) return;
-    await fetch(`/api/calibrations/${encodeURIComponent(activeCal.calibrationId)}/mark-stale`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ reason: 'Camera moved or resolution changed' }),
-    });
-    onCalibrationsUpdated();
+    if (!window.confirm('Mark this camera calibration as needing recalibration?')) return;
+    try {
+      const res = await fetch(`/api/calibrations/${encodeURIComponent(activeCal.calibrationId)}/mark-stale`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reason: 'Camera moved or resolution changed' }),
+      });
+      if (res.ok) {
+        onCalibrationsUpdated();
+        setMessage('Calibration marked as needing recalibration.');
+      } else {
+        setError(`Failed to mark calibration stale (HTTP ${res.status}).`);
+      }
+    } catch (err) {
+      setError(`Request failed: ${String(err)}`);
+    }
   };
 
   if (!activeCam) {
@@ -558,54 +598,35 @@ export function CalibrationWizard({
         <div className="grid-2">
           <label className="field">
             Measured Square Width (mm)
-            <input
-              type="text"
-              inputMode="decimal"
-              value={squareMmText}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setSquareMmText(raw);
-                const sqMm = parseFloat(raw);
-                if (Number.isFinite(sqMm) && sqMm > 0) {
-                  const mkMm = Number((sqMm * 0.75).toFixed(2));
-                  setMarkerMmText(String(mkMm));
-                  onChangeBoardSpec({
-                    ...boardSpec,
-                    squareLengthM: Number((sqMm / 1000).toFixed(6)),
-                    markerLengthM: Number((mkMm / 1000).toFixed(6)),
-                  });
-                }
-              }}
-              onBlur={() => {
-                const sqMm = parseFloat(squareMmText);
-                if (!Number.isFinite(sqMm) || sqMm <= 0) {
-                  setSquareMmText(String(Number((boardSpec.squareLengthM * 1000).toFixed(2))));
-                }
+            <NumberInput
+              min={5}
+              max={1000}
+              decimals={2}
+              value={Number((boardSpec.squareLengthM * 1000).toFixed(2))}
+              onChange={(sqMm) => {
+                const mkMm = Number((sqMm * 0.75).toFixed(2));
+                onChangeBoardSpec({
+                  ...boardSpec,
+                  squareLengthM: Number((sqMm / 1000).toFixed(6)),
+                  markerLengthM: Number((mkMm / 1000).toFixed(6)),
+                });
               }}
             />
           </label>
           <label className="field">
             Inner Marker Width (mm)
-            <input
-              type="text"
-              inputMode="decimal"
-              value={markerMmText}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setMarkerMmText(raw);
-                const mkMm = parseFloat(raw);
-                if (Number.isFinite(mkMm) && mkMm > 0) {
-                  onChangeBoardSpec({
-                    ...boardSpec,
-                    markerLengthM: Number((mkMm / 1000).toFixed(6)),
-                  });
-                }
-              }}
-              onBlur={() => {
-                const mkMm = parseFloat(markerMmText);
-                if (!Number.isFinite(mkMm) || mkMm <= 0) {
-                  setMarkerMmText(String(Number((boardSpec.markerLengthM * 1000).toFixed(2))));
-                }
+            <NumberInput
+              min={3}
+              max={Math.max(4, Number((boardSpec.squareLengthM * 1000 - 1).toFixed(2)))}
+              decimals={2}
+              value={Number((boardSpec.markerLengthM * 1000).toFixed(2))}
+              onChange={(mkMm) => {
+                const maxMk = boardSpec.squareLengthM * 1000 - 0.5;
+                if (mkMm >= maxMk) return;
+                onChangeBoardSpec({
+                  ...boardSpec,
+                  markerLengthM: Number((mkMm / 1000).toFixed(6)),
+                });
               }}
             />
           </label>
@@ -685,9 +706,9 @@ export function CalibrationWizard({
           <button className="btn primary" disabled={busy} onClick={() => void captureIntrinsicsSample()}>
             <Sparkles size={14} /> Capture Snapshot
           </button>
-          <label className="btn" style={{ cursor: 'pointer' }}>
+          <label className={`btn ${busy ? 'disabled' : ''}`} style={{ cursor: busy ? 'not-allowed' : 'pointer' }}>
             <Upload size={14} /> Upload Photos
-            <input type="file" accept="image/*" multiple hidden onChange={handleUploadIntrinsics} />
+            <input type="file" accept="image/*" multiple hidden disabled={busy} onChange={handleUploadIntrinsics} />
           </label>
           <button
             className="btn success"
@@ -744,6 +765,7 @@ export function CalibrationWizard({
                     className="btn danger"
                     style={{ padding: '2px 6px', fontSize: 11, minHeight: 26 }}
                     onClick={() => {
+                      if (!window.confirm(`Remove lens snapshot #${idx + 1}?`)) return;
                       setSamples((prev) => prev.filter((item) => item.id !== s.id));
                       setSampleErrors({});
                       if (effectiveCalId) {
@@ -837,14 +859,18 @@ export function CalibrationWizard({
               </button>
               <button
                 className="btn primary"
-                disabled={busy || !activeCal || !snapUrl}
+                disabled={busy || !activeCal || !snapUrl || snapError}
                 onClick={() => void handleSolveFromWallCorners()}
               >
                 Locate Camera from 4 Corners
               </button>
             </div>
 
-            {snapUrl && (
+            {snapError && (
+              <div className="pill err">Could not load camera snapshot — check that the camera stream is online and click Refresh Snapshot.</div>
+            )}
+
+            {snapUrl && !snapError && (
               <div
                 style={{
                   position: 'relative',
@@ -860,7 +886,9 @@ export function CalibrationWizard({
                   alt="Room wall snapshot"
                   style={{ width: '100%', display: 'block', userSelect: 'none' }}
                   draggable={false}
+                  onError={() => setSnapError(true)}
                   onLoad={(e) => {
+                    setSnapError(false);
                     const img = e.currentTarget;
                     if (img.naturalWidth > 0) {
                       setSnapSize({ w: img.naturalWidth, h: img.naturalHeight });
@@ -957,27 +985,17 @@ export function CalibrationWizard({
               </label>
               <label className="field">
                 Distance Out From Wall (m)
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={wallOffsetMText}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setWallOffsetMText(raw);
-                    const m = parseFloat(raw);
-                    if (Number.isFinite(m) && m >= 0) {
-                      onChangeWallPlacement({
-                        ...wallPlacement,
-                        wallOffsetM: Number(m.toFixed(4)),
-                      });
-                    }
-                  }}
-                  onBlur={() => {
-                    const m = parseFloat(wallOffsetMText);
-                    if (!Number.isFinite(m) || m < 0) {
-                      setWallOffsetMText(String(Number(wallPlacement.wallOffsetM.toFixed(3))));
-                    }
-                  }}
+                <NumberInput
+                  min={0}
+                  max={20}
+                  decimals={4}
+                  value={wallPlacement.wallOffsetM}
+                  onChange={(m) =>
+                    onChangeWallPlacement({
+                      ...wallPlacement,
+                      wallOffsetM: Number(m.toFixed(4)),
+                    })
+                  }
                 />
               </label>
             </div>
@@ -990,18 +1008,22 @@ export function CalibrationWizard({
               >
                 Locate Camera from Feed
               </button>
-              <label className="btn" style={{ cursor: activeCal ? 'pointer' : 'not-allowed' }}>
+              <label
+                className={`btn ${!activeCal || busy ? 'disabled' : ''}`}
+                style={{ cursor: activeCal && !busy ? 'pointer' : 'not-allowed' }}
+              >
                 <Upload size={14} /> Upload Wall Snapshot
                 <input
                   type="file"
                   accept="image/*"
                   hidden
-                  disabled={!activeCal}
+                  disabled={!activeCal || busy}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
                     const reader = new FileReader();
                     reader.onload = () => void handleSolveExtrinsics(String(reader.result));
+                    reader.onerror = () => setError(`Failed to read ${file.name}`);
                     reader.readAsDataURL(file);
                     e.target.value = '';
                   }}

@@ -57,9 +57,39 @@ function makeTextSprite(text: string, color: string, bg = 'rgba(11,15,23,0.82)',
   return sprite;
 }
 
+function disposeObject3D(obj: THREE.Object3D): void {
+  obj.traverse((child) => {
+    const geom = (child as { geometry?: THREE.BufferGeometry }).geometry;
+    if (geom && typeof geom.dispose === 'function') {
+      geom.dispose();
+    }
+    const mat = (child as { material?: THREE.Material | THREE.Material[] }).material;
+    if (mat) {
+      const mats = Array.isArray(mat) ? mat : [mat];
+      for (const m of mats) {
+        const tex = (m as { map?: THREE.Texture | null }).map;
+        if (tex && typeof tex.dispose === 'function') {
+          tex.dispose();
+        }
+        if (typeof m.dispose === 'function') {
+          m.dispose();
+        }
+      }
+    }
+  });
+}
+
+function disposeGroup(group: THREE.Group): void {
+  for (const child of [...group.children]) {
+    disposeObject3D(child);
+    group.remove(child);
+  }
+}
+
 interface Props {
   room: RoomConfig;
   selectedLightId: string | null;
+  selectedCameraId?: string | null;
   onSelectLight: (id: string | null) => void;
   onMoveLight: (id: string, newCenter: Vec3) => void;
   onResizeLight: (id: string, patch: { radius?: number; size?: Vec3 }) => void;
@@ -73,6 +103,7 @@ interface Props {
 export function RoomViewport3D({
   room,
   selectedLightId,
+  selectedCameraId,
   onSelectLight,
   onMoveLight,
   onResizeLight,
@@ -165,27 +196,25 @@ export function RoomViewport3D({
         const shape = obj.userData.shape as 'sphere' | 'box';
         if (shape === 'sphere') {
           const baseR = (obj.userData.baseRadius as number) ?? 0.2;
-          const sx = Math.abs(obj.scale.x);
-          const sy = Math.abs(obj.scale.y);
-          const sz = Math.abs(obj.scale.z);
-          // Pick whichever axis moved furthest from 1.0 for uniform sphere scaling
-          const diffs = [
-            { s: sx, d: Math.abs(sx - 1) },
-            { s: sy, d: Math.abs(sy - 1) },
-            { s: sz, d: Math.abs(sz - 1) },
-          ];
-          diffs.sort((a, b) => b.d - a.d);
-          const uniformScale = clamp(diffs[0].s, 0.2, 8.0);
+          const axis = transform.axis;
+          const activeScale = axis?.includes('X')
+            ? Math.abs(obj.scale.x)
+            : axis?.includes('Y')
+              ? Math.abs(obj.scale.y)
+              : axis?.includes('Z')
+                ? Math.abs(obj.scale.z)
+                : Math.max(Math.abs(obj.scale.x), Math.abs(obj.scale.y), Math.abs(obj.scale.z));
+          const uniformScale = clamp(activeScale, 0.2, 8.0);
           obj.scale.set(uniformScale, uniformScale, uniformScale);
           onResizeLightRef.current(lightId, {
-            radius: round2(clamp(baseR * uniformScale, 0.06, 2.0)),
+            radius: round2(clamp(baseR * uniformScale, 0.05, 3.0)),
           });
         } else {
-          const baseSize = (obj.userData.baseSize as Vec3) ?? [0.35, 0.35, 0.2];
+          const baseSize = (obj.userData.baseSize as Vec3) ?? [0.45, 0.35, 0.2];
           // Three.js box axes: X = room width (size[0]), Y = room height (size[2]), Z = room depth (size[1])
-          const nextW = round2(clamp(baseSize[0] * Math.abs(obj.scale.x), 0.08, 6.0));
-          const nextD = round2(clamp(baseSize[1] * Math.abs(obj.scale.z), 0.08, 6.0));
-          const nextH = round2(clamp(baseSize[2] * Math.abs(obj.scale.y), 0.05, 4.0));
+          const nextW = round2(clamp(baseSize[0] * Math.abs(obj.scale.x), 0.05, 10.0));
+          const nextD = round2(clamp(baseSize[1] * Math.abs(obj.scale.z), 0.05, 10.0));
+          const nextH = round2(clamp(baseSize[2] * Math.abs(obj.scale.y), 0.05, 6.0));
           onResizeLightRef.current(lightId, { size: [nextW, nextD, nextH] });
         }
       }
@@ -233,6 +262,7 @@ export function RoomViewport3D({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if (e.key === 'Escape') {
@@ -251,7 +281,8 @@ export function RoomViewport3D({
     const onResize = () => {
       if (!container) return;
       const w = container.clientWidth;
-      const h = Math.max(container.clientHeight, 1);
+      const h = container.clientHeight;
+      if (w <= 0 || h <= 0) return;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
@@ -262,6 +293,8 @@ export function RoomViewport3D({
     let rafId = 0;
     const animate = () => {
       rafId = requestAnimationFrame(animate);
+      // Skip GPU render work while hidden (e.g. mobile tabs when 3D pane is display:none)
+      if (container.clientWidth <= 0 || container.clientHeight <= 0) return;
       orbit.update();
       renderer.render(scene, camera);
     };
@@ -273,10 +306,19 @@ export function RoomViewport3D({
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('keydown', onKeyDown);
+      transform.detach();
+      disposeGroup(roomGroupRef.current);
+      disposeGroup(lightsGroupRef.current);
+      disposeGroup(camerasGroupRef.current);
+      disposeGroup(boardGroupRef.current);
+      disposeGroup(telemetryGroupRef.current);
+      lightMeshesRef.current.clear();
       transform.dispose();
       orbit.dispose();
       renderer.dispose();
-      container.removeChild(renderer.domElement);
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
     };
   }, []);
 
@@ -290,11 +332,12 @@ export function RoomViewport3D({
   // Update Room Box & Floor Grid
   useEffect(() => {
     const grp = roomGroupRef.current;
-    grp.clear();
+    disposeGroup(grp);
 
     const [L, W, H] = room.dimensions;
     const boxGeom = new THREE.BoxGeometry(L, H, W);
     const edges = new THREE.EdgesGeometry(boxGeom);
+    boxGeom.dispose();
     const wire = new THREE.LineSegments(
       edges,
       new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.75 }),
@@ -455,7 +498,7 @@ export function RoomViewport3D({
   // Render calibrated cameras + frustums
   useEffect(() => {
     const grp = camerasGroupRef.current;
-    grp.clear();
+    disposeGroup(grp);
 
     for (const cal of calibrations) {
       if (!cal.extrinsics) continue;
@@ -498,7 +541,7 @@ export function RoomViewport3D({
   // Render ChArUco wall board preview
   useEffect(() => {
     const grp = boardGroupRef.current;
-    grp.clear();
+    disposeGroup(grp);
     if (!showBoardPreview || !boardSpec || !wallPlacement) return;
 
     const geom = computeWallBoardGeometry(room.dimensions, wallPlacement, boardSpec);
@@ -529,18 +572,18 @@ export function RoomViewport3D({
   // Render live/replay skeleton & pointing ray
   useEffect(() => {
     const grp = telemetryGroupRef.current;
-    grp.clear();
+    disposeGroup(grp);
     if (!telemetry?.roomSpaceLandmarks) return;
 
     const lms = telemetry.roomSpaceLandmarks;
     const pts = lms.map((p) => new THREE.Vector3(...roomToThreeJs(p)));
 
     const jointMat = new THREE.MeshBasicMaterial({ color: '#e2e8f0' });
+    const wristMat = new THREE.MeshBasicMaterial({ color: '#22c55e' });
     const jointGeom = new THREE.SphereGeometry(0.028, 8, 8);
     pts.forEach((p, idx) => {
-      const m = new THREE.Mesh(jointGeom, jointMat);
+      const m = new THREE.Mesh(jointGeom, idx === 16 || idx === 15 ? wristMat : jointMat);
       m.position.copy(p);
-      if (idx === 16 || idx === 15) m.material = new THREE.MeshBasicMaterial({ color: '#22c55e' });
       grp.add(m);
     });
 
@@ -605,7 +648,10 @@ export function RoomViewport3D({
       cam.position.set(L / 2, Math.max(L, W) * 1.45, -W / 2 + 0.01);
       orbit.target.set(L / 2, 0, -W / 2);
     } else {
-      const cal = calibrations.find((c) => c.extrinsics);
+      const cal =
+        (selectedCameraId
+          ? calibrations.find((c) => c.cameraId === selectedCameraId && c.extrinsics)
+          : null) ?? calibrations.find((c) => c.extrinsics);
       if (cal?.extrinsics) {
         const p = roomToThreeJs(cal.extrinsics.cameraPositionRoom);
         const f = roomToThreeJs(cal.extrinsics.cameraForwardRoom);

@@ -59,25 +59,39 @@ export function ControlPanel({
   const activeCam = room.cameras.find((c) => c.id === selectedCameraId) ?? room.cameras[0];
 
   useEffect(() => {
+    let cancelled = false;
+    let timerId: number | null = null;
     const loadEvents = async () => {
       try {
         const res = await fetch('/api/ha/events');
-        if (res.ok) {
+        if (res.ok && !cancelled) {
           const data = await res.json();
-          setHaEvents(data.events ?? []);
+          const all = (data.events as HaEvent[]) ?? [];
+          setHaEvents(all.filter((e) => e.roomId === room.roomId));
         }
       } catch {
         // Ignore transient poll errors
+      } finally {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => void loadEvents(), 2500);
+        }
       }
     };
     void loadEvents();
-    const id = window.setInterval(() => void loadEvents(), 2500);
-    return () => window.clearInterval(id);
-  }, []);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [room.roomId]);
 
   useEffect(() => {
-    if (!activeCam) return;
+    if (!activeCam) {
+      setAudioStatus(null);
+      return;
+    }
+    setAudioStatus(null);
     let cancelled = false;
+    let timerId: number | null = null;
     const poll = async () => {
       try {
         const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/status`);
@@ -86,31 +100,45 @@ export function ControlPanel({
         }
       } catch {
         // Ignore transient poll errors
+      } finally {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => void poll(), 600);
+        }
       }
     };
     void poll();
-    const id = window.setInterval(() => void poll(), 600);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (timerId !== null) window.clearTimeout(timerId);
     };
   }, [activeCam?.id]);
 
   const handleSimulateClap = async () => {
     if (!activeCam) return;
-    const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/test-clap`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ clapCount: room.clapCount }),
-    });
-    if (res.ok) {
-      setAudioStatus(await res.json());
+    try {
+      const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/test-clap`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ clapCount: room.clapCount }),
+      });
+      if (res.ok) {
+        setAudioStatus(await res.json());
+      }
+    } catch {
+      // Ignore network failure on manual test trigger
     }
   };
 
+  const topCandidate = liveTelemetry?.candidateScores?.[0];
   const targetLight = liveTelemetry?.selectedEntityId
-    ? room.lights.find((l) => l.entityId === liveTelemetry.selectedEntityId)
+    ? ((topCandidate && topCandidate.entityId === liveTelemetry.selectedEntityId
+        ? room.lights.find((l) => l.id === topCandidate.lightId)
+        : null) ?? room.lights.find((l) => l.entityId === liveTelemetry.selectedEntityId))
     : null;
+  const presetWindows = [3, 5, 7, 10, 15];
+  const windowOptions = presetWindows.includes(room.listenWindowSec)
+    ? presetWindows
+    : [...presetWindows, room.listenWindowSec].sort((a, b) => a - b);
 
   return (
     <>
@@ -219,11 +247,11 @@ export function ControlPanel({
               value={room.listenWindowSec}
               onChange={(e) => onUpdateRoom({ listenWindowSec: Number(e.target.value) })}
             >
-              <option value={3}>3 sec</option>
-              <option value={5}>5 sec</option>
-              <option value={7}>7 sec</option>
-              <option value={10}>10 sec</option>
-              <option value={15}>15 sec</option>
+              {windowOptions.map((sec) => (
+                <option key={sec} value={sec}>
+                  {sec} sec
+                </option>
+              ))}
             </select>
           </label>
           <label className="field">
@@ -252,6 +280,14 @@ export function ControlPanel({
 
         {!inferenceEnabled ? (
           <div className="muted">Tracking is paused.</div>
+        ) : liveTelemetry?.triggerStatus === 'ha_error' ? (
+          <div className="pill err" style={{ borderRadius: 8, padding: 10 }}>
+            Home Assistant command failed — check connection &amp; token in Settings.
+          </div>
+        ) : liveTelemetry?.triggerStatus === 'ambiguous' ? (
+          <div className="pill warn" style={{ borderRadius: 8, padding: 10 }}>
+            Multiple lights are too close in your aim cone — point more directly at one fixture.
+          </div>
         ) : targetLight ? (
           <div className="pill ok" style={{ borderRadius: 8, padding: 10 }}>
             Aiming at <b>{targetLight.name}</b> ({targetLight.entityId})
@@ -307,7 +343,11 @@ export function ControlPanel({
               </div>
               <div className="muted">{ev.detail}</div>
             </div>
-            <span className={`pill ${ev.dryRun ? 'warn' : 'ok'}`}>
+            <span
+              className={`pill ${
+                ev.dryRun ? 'warn' : ev.status === 'sent' ? 'ok' : 'err'
+              }`}
+            >
               {ev.dryRun ? 'TEST' : ev.status.toUpperCase()}
             </span>
           </div>

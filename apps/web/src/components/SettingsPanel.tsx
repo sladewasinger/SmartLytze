@@ -68,28 +68,42 @@ export function SettingsPanel({
   const [playingReplay, setPlayingReplay] = useState(false);
 
   const loadReplays = async () => {
-    const res = await fetch('/api/replays');
-    if (res.ok) {
-      const data = await res.json();
-      setReplays(data.replays ?? []);
+    try {
+      const res = await fetch('/api/replays');
+      if (res.ok) {
+        const data = await res.json();
+        setReplays(data.replays ?? []);
+      }
+    } catch {
+      // Ignore transient replay load errors
     }
   };
 
   useEffect(() => {
+    let cancelled = false;
     const loadHa = async () => {
-      const res = await fetch('/api/ha/config');
-      if (res.ok) {
-        const data = await res.json();
-        if (data.baseUrl) setHaBaseUrl(data.baseUrl);
-        setHasToken(Boolean(data.hasToken));
+      try {
+        const res = await fetch('/api/ha/config');
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          if (data.baseUrl) setHaBaseUrl(data.baseUrl);
+          setHasToken(Boolean(data.hasToken));
+        }
+      } catch {
+        // Ignore transient HA config load errors
       }
     };
     void loadHa();
     void loadReplays();
-  }, []);
+    return () => {
+      cancelled = true;
+      // Always exit replay mode on unmount so the 3D viewport is never permanently locked
+      onReplayFrame(null);
+    };
+  }, [onReplayFrame]);
 
   useEffect(() => {
-    if (!testEntityId && haLights[0]?.entityId) {
+    if (haLights.length > 0 && !haLights.some((l) => l.entityId === testEntityId)) {
       setTestEntityId(haLights[0].entityId);
     }
   }, [haLights, testEntityId]);
@@ -101,16 +115,20 @@ export function SettingsPanel({
   }, [recording, liveTelemetry]);
 
   useEffect(() => {
+    if (activeReplay.length === 0) {
+      onReplayFrame(null);
+    } else {
+      onReplayFrame(activeReplay[replayIdx] ?? null);
+    }
+  }, [activeReplay, replayIdx, onReplayFrame]);
+
+  useEffect(() => {
     if (!playingReplay || activeReplay.length === 0) return;
     const id = window.setInterval(() => {
-      setReplayIdx((prev) => {
-        const next = (prev + 1) % activeReplay.length;
-        onReplayFrame(activeReplay[next]);
-        return next;
-      });
+      setReplayIdx((prev) => (prev + 1) % activeReplay.length);
     }, 150);
     return () => window.clearInterval(id);
-  }, [playingReplay, activeReplay, onReplayFrame]);
+  }, [playingReplay, activeReplay]);
 
   const handleSaveHa = async () => {
     setBusyHa(true);
@@ -126,7 +144,10 @@ export function SettingsPanel({
       });
       const data = await res.json();
       if (!res.ok) {
-        setHaStatus({ ok: false, text: JSON.stringify(data.error ?? data) });
+        setHaStatus({
+          ok: false,
+          text: typeof data.error === 'string' ? data.error : JSON.stringify(data.error ?? data),
+        });
         return;
       }
       setHasToken(Boolean(data.hasToken));
@@ -135,6 +156,8 @@ export function SettingsPanel({
       if (data.connected) {
         await onRefreshHaLights();
       }
+    } catch (err) {
+      setHaStatus({ ok: false, text: `Request failed: ${String(err)}` });
     } finally {
       setBusyHa(false);
     }
@@ -143,18 +166,36 @@ export function SettingsPanel({
   const handleTestToggle = async () => {
     const target = testEntityId.trim() || room.lights[0]?.entityId;
     if (!target) return;
-    const res = await fetch('/api/ha/toggle', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        roomId: room.roomId,
-        entityId: target,
-        action: 'toggle',
-        forceLive: true,
-      }),
-    });
-    if (res.ok) {
-      setHaStatus({ ok: true, text: `Sent live toggle to ${target}` });
+    setBusyHa(true);
+    setHaStatus(null);
+    try {
+      const res = await fetch('/api/ha/toggle', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          roomId: room.roomId,
+          entityId: target,
+          action: 'toggle',
+          forceLive: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setHaStatus({ ok: false, text: `Toggle failed: ${JSON.stringify(data.error ?? data)}` });
+        return;
+      }
+      const ev = data.event ?? data.events?.[0];
+      if (ev?.status === 'sent') {
+        setHaStatus({ ok: true, text: `Sent ${ev.action} to ${target}` });
+      } else if (ev?.status === 'simulated') {
+        setHaStatus({ ok: false, text: `Simulated only (${ev.detail})` });
+      } else {
+        setHaStatus({ ok: false, text: `Home Assistant error (${ev?.status ?? 'unknown'}): ${ev?.detail ?? ''}` });
+      }
+    } catch (err) {
+      setHaStatus({ ok: false, text: `Toggle failed: ${String(err)}` });
+    } finally {
+      setBusyHa(false);
     }
   };
 
@@ -166,28 +207,35 @@ export function SettingsPanel({
     }
     setRecording(false);
     if (recordedFrames.length > 0) {
-      await fetch('/api/replays', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          roomId: room.roomId,
-          cameraId: selectedCameraId ?? room.cameras[0]?.id ?? 'cam-sim-1',
-          frames: recordedFrames,
-        }),
-      });
-      await loadReplays();
+      try {
+        await fetch('/api/replays', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            roomId: room.roomId,
+            cameraId: selectedCameraId ?? room.cameras[0]?.id ?? 'cam-sim-1',
+            frames: recordedFrames,
+          }),
+        });
+        await loadReplays();
+      } catch {
+        // ignore save failure
+      }
     }
   };
 
   const openReplay = async (sessionId: string) => {
-    const res = await fetch(`/api/replays/${encodeURIComponent(sessionId)}`);
-    if (!res.ok) return;
-    const data = await res.json();
-    const frames = (data.frames ?? []) as TelemetryFrame[];
-    setActiveReplay(frames);
-    setReplayIdx(0);
-    setPlayingReplay(false);
-    onReplayFrame(frames[0] ?? null);
+    try {
+      const res = await fetch(`/api/replays/${encodeURIComponent(sessionId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const frames = (data.frames ?? []) as TelemetryFrame[];
+      setActiveReplay(frames);
+      setReplayIdx(0);
+      setPlayingReplay(false);
+    } catch {
+      // ignore load failure
+    }
   };
 
   return (
@@ -265,7 +313,12 @@ export function SettingsPanel({
               onChange={(e) => setTestEntityId(e.target.value)}
             />
           )}
-          <button className="btn success" style={{ flexShrink: 0 }} onClick={() => void handleTestToggle()}>
+          <button
+            className="btn success"
+            style={{ flexShrink: 0 }}
+            disabled={busyHa}
+            onClick={() => void handleTestToggle()}
+          >
             <Zap size={14} /> Test Toggle
           </button>
         </div>
@@ -289,7 +342,16 @@ export function SettingsPanel({
           <button
             type="button"
             className={`seg-btn ${!room.dryRun ? 'active' : ''}`}
-            onClick={() => onUpdateRoom({ dryRun: false })}
+            onClick={() => {
+              if (!room.dryRun) return;
+              if (
+                !hasToken &&
+                !window.confirm('Home Assistant token is not configured yet. Switch to Live Mode anyway?')
+              ) {
+                return;
+              }
+              onUpdateRoom({ dryRun: false });
+            }}
           >
             Live Light Control
           </button>
@@ -359,18 +421,14 @@ export function SettingsPanel({
                 max={Math.max(activeReplay.length - 1, 0)}
                 value={replayIdx}
                 onChange={(e) => {
-                  const idx = Number(e.target.value);
-                  setReplayIdx(idx);
-                  onReplayFrame(activeReplay[idx]);
+                  setReplayIdx(Number(e.target.value));
                 }}
               />
               <div className="row">
                 <button
                   className="btn"
                   onClick={() => {
-                    const idx = Math.max(0, replayIdx - 1);
-                    setReplayIdx(idx);
-                    onReplayFrame(activeReplay[idx]);
+                    setReplayIdx((prev) => Math.max(0, prev - 1));
                   }}
                 >
                   <SkipBack size={14} /> Step
@@ -382,9 +440,7 @@ export function SettingsPanel({
                 <button
                   className="btn"
                   onClick={() => {
-                    const idx = Math.min(activeReplay.length - 1, replayIdx + 1);
-                    setReplayIdx(idx);
-                    onReplayFrame(activeReplay[idx]);
+                    setReplayIdx((prev) => Math.min(activeReplay.length - 1, prev + 1));
                   }}
                 >
                   <SkipForward size={14} /> Step

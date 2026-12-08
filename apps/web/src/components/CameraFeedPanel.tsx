@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Camera, CheckCircle2, Eye, EyeOff, Mic, Radio, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Camera, CheckCircle2, Eye, EyeOff, Mic, Radio, RefreshCw, Trash2 } from 'lucide-react';
 import type { CameraConfig, RoomConfig } from '@smartlytze/contracts';
 
 interface Props {
@@ -40,13 +40,17 @@ export function CameraFeedPanel({
   const [probeRes, setProbeRes] = useState<ProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [streamError, setStreamError] = useState(false);
+  const [streamRetryTick, setStreamRetryTick] = useState(0);
+  const mjpegImgRef = useRef<HTMLImageElement | null>(null);
   const [audioStatus, setAudioStatus] = useState<{
     enabled: boolean;
     connected: boolean;
     rmsDb: number;
     noiseFloorDb: number;
     pendingClaps: number;
+    requiredClaps?: number;
     triggerCount: number;
     inferenceActive: boolean;
     activeRemainingSec: number;
@@ -56,9 +60,26 @@ export function CameraFeedPanel({
   const activeCam: CameraConfig | undefined =
     room.cameras.find((c) => c.id === selectedCameraId) ?? room.cameras[0];
 
+  // Explicitly tear down MJPEG HTTP connection on camera/overlay change or unmount
+  // to avoid exhausting Chromium's 6-connection HTTP/1.1 pool.
   useEffect(() => {
-    if (!activeCam) return;
+    setStreamError(false);
+    const imgEl = mjpegImgRef.current;
+    return () => {
+      if (imgEl) {
+        imgEl.src = '';
+      }
+    };
+  }, [activeCam?.id, overlay, streamRetryTick]);
+
+  useEffect(() => {
+    if (!activeCam) {
+      setAudioStatus(null);
+      return;
+    }
+    setAudioStatus(null);
     let cancelled = false;
+    let timerId: number | null = null;
     const poll = async () => {
       try {
         const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/status`);
@@ -67,23 +88,34 @@ export function CameraFeedPanel({
         }
       } catch {
         // Ignore transient poll errors
+      } finally {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => void poll(), 600);
+        }
       }
     };
     void poll();
-    const id = window.setInterval(() => void poll(), 600);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (timerId !== null) window.clearTimeout(timerId);
     };
   }, [activeCam?.id]);
 
   const handleTestClap = async () => {
     if (!activeCam) return;
-    const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/test-clap`, {
-      method: 'POST',
-    });
-    if (res.ok) {
-      setAudioStatus(await res.json());
+    try {
+      const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/test-clap`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ clapCount: room.clapCount }),
+      });
+      if (res.ok) {
+        setAudioStatus(await res.json());
+      } else {
+        setStatusMsg({ text: `Clap simulation failed (HTTP ${res.status}).`, isError: true });
+      }
+    } catch (err) {
+      setStatusMsg({ text: `Clap simulation failed: ${String(err)}`, isError: true });
     }
   };
 
@@ -128,6 +160,10 @@ export function CameraFeedPanel({
   };
 
   const handleSaveCamera = async () => {
+    if (!camId.trim()) {
+      setStatusMsg({ text: 'Camera ID cannot be empty.', isError: true });
+      return;
+    }
     setSaving(true);
     setStatusMsg(null);
     try {
@@ -145,27 +181,59 @@ export function CameraFeedPanel({
       });
       const data = await res.json();
       if (!res.ok) {
-        setStatusMsg(`Save failed: ${JSON.stringify(data.error ?? data)}`);
+        setStatusMsg({
+          text: `Save failed: ${typeof data.error === 'string' ? data.error : JSON.stringify(data.error ?? data)}`,
+          isError: true,
+        });
         return;
       }
       onRoomUpdated(data.room);
       onSelectCamera(camId.trim());
       setStreamUrl('');
-      setStatusMsg('Camera saved (stream URL stored server-side only).');
+      setStatusMsg({ text: 'Camera saved (stream URL stored server-side only).', isError: false });
+    } catch (err) {
+      setStatusMsg({ text: `Save failed: ${String(err)}`, isError: true });
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDelete = async (id: string) => {
-    const res = await fetch(
-      `/api/rooms/${encodeURIComponent(room.roomId)}/cameras/${encodeURIComponent(id)}`,
-      { method: 'DELETE' },
-    );
-    if (res.ok) {
-      const data = await res.json();
-      onRoomUpdated(data.room);
+  const handleDelete = async (cam: CameraConfig) => {
+    if (!window.confirm(`Delete camera "${cam.name}" (${cam.id}) and its saved stream URL?`)) {
+      return;
     }
+    try {
+      const res = await fetch(
+        `/api/rooms/${encodeURIComponent(room.roomId)}/cameras/${encodeURIComponent(cam.id)}`,
+        { method: 'DELETE' },
+      );
+      if (res.ok) {
+        const data = await res.json();
+        onRoomUpdated(data.room);
+      } else {
+        setStatusMsg({ text: `Delete failed (HTTP ${res.status}).`, isError: true });
+      }
+    } catch (err) {
+      setStatusMsg({ text: `Delete failed: ${String(err)}`, isError: true });
+    }
+  };
+
+  const populateFormFromCamera = (c: CameraConfig) => {
+    setCamId(c.id);
+    setCamName(c.name);
+    setSourceType(c.sourceType);
+    setAudioTriggerEnabled(c.audioTriggerEnabled);
+    setStreamUrl('');
+  };
+
+  const prepareNewCameraForm = () => {
+    const nextIdx = room.cameras.length + 1;
+    setCamId(`cam-${nextIdx}`);
+    setCamName(`Camera ${nextIdx}`);
+    setSourceType('rtsp');
+    setAudioTriggerEnabled(true);
+    setStreamUrl('');
+    setStatusMsg(null);
   };
 
   return (
@@ -176,11 +244,18 @@ export function CameraFeedPanel({
           <span className="muted">{room.cameras.length} in room</span>
         </div>
 
+        {room.cameras.length === 0 && (
+          <div className="muted">No cameras registered in this room yet. Add one below.</div>
+        )}
+
         {room.cameras.map((c) => (
           <div
             key={c.id}
             className={`list-item ${activeCam?.id === c.id ? 'selected' : ''}`}
-            onClick={() => onSelectCamera(c.id)}
+            onClick={() => {
+              onSelectCamera(c.id);
+              populateFormFromCamera(c);
+            }}
           >
             <div>
               <div style={{ fontWeight: 600, fontSize: 13 }}>{c.name}</div>
@@ -192,9 +267,10 @@ export function CameraFeedPanel({
               {c.calibrationId && <span className="pill ok">Calibrated</span>}
               <button
                 className="btn danger"
+                title={`Delete ${c.name}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  void handleDelete(c.id);
+                  void handleDelete(c);
                 }}
               >
                 <Trash2 size={14} />
@@ -218,27 +294,63 @@ export function CameraFeedPanel({
               <option value="none">Raw Feed</option>
             </select>
           </div>
-          <img
-            key={`${activeCam.id}:${overlay}`}
-            className="preview-img"
-            src={`/api/cameras/${encodeURIComponent(activeCam.id)}/stream.mjpeg?overlay=${overlay}`}
-            alt="Live proxied camera preview"
-          />
+          {streamError ? (
+            <div className="pill err" style={{ borderRadius: 8, padding: 12, justifyContent: 'space-between' }}>
+              <span>Live camera stream disconnected or unavailable.</span>
+              <button
+                className="btn"
+                onClick={() => {
+                  setStreamError(false);
+                  setStreamRetryTick((t) => t + 1);
+                }}
+              >
+                <RefreshCw size={13} /> Retry Stream
+              </button>
+            </div>
+          ) : (
+            <img
+              ref={mjpegImgRef}
+              key={`${activeCam.id}:${overlay}:${streamRetryTick}`}
+              className="preview-img"
+              src={`/api/cameras/${encodeURIComponent(activeCam.id)}/stream.mjpeg?overlay=${overlay}&t=${streamRetryTick}`}
+              alt="Live proxied camera preview"
+              onError={() => setStreamError(true)}
+            />
+          )}
           <div className="row">
             <button className="btn" disabled={probing} onClick={() => void handleProbe(true)}>
               <Radio size={14} /> {probing ? 'Testing...' : 'Test Active Stream (ffprobe)'}
             </button>
             <button className="btn" onClick={() => void handleTestClap()}>
-              <Mic size={14} /> Simulate 3-Clap Trigger
+              <Mic size={14} /> Simulate {room.clapCount}-Clap Trigger
             </button>
           </div>
           {audioStatus && (
-            <div className={`pill ${audioStatus.inferenceActive ? 'ok' : ''}`} style={{ borderRadius: 8, padding: 8 }}>
+            <div
+              className={`pill ${audioStatus.inferenceActive ? 'ok' : audioStatus.lastError ? 'warn' : ''}`}
+              style={{ borderRadius: 8, padding: 8 }}
+            >
               <span className="mono">
                 Mic: {audioStatus.connected ? `${audioStatus.rmsDb} dBFS (floor ${audioStatus.noiseFloorDb})` : audioStatus.enabled ? 'connecting...' : 'disabled'} •{' '}
-                Claps: {audioStatus.pendingClaps}/3 (triggers: {audioStatus.triggerCount}) •{' '}
+                Claps: {audioStatus.pendingClaps}/{audioStatus.requiredClaps ?? room.clapCount} (triggers: {audioStatus.triggerCount}) •{' '}
                 {audioStatus.inferenceActive ? `ACTIVE (${audioStatus.activeRemainingSec}s)` : 'idle'}
+                {audioStatus.lastError ? ` • ${audioStatus.lastError}` : ''}
               </span>
+            </div>
+          )}
+          {probeRes && (
+            <div className={`pill ${probeRes.reachable ? 'ok' : 'err'}`} style={{ borderRadius: 8, padding: 10 }}>
+              {probeRes.reachable ? (
+                <div className="mono">
+                  <CheckCircle2 size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                  {probeRes.width}×{probeRes.height} @ {probeRes.fps} fps ({probeRes.videoCodec}) •{' '}
+                  Audio: {probeRes.hasAudio ? `${probeRes.audioCodec} (${probeRes.audioLevelDb ?? 'ok'} dBFS)` : 'none'} •{' '}
+                  {probeRes.latencyMs} ms
+                  {probeRes.note ? ` — ${probeRes.note}` : ''}
+                </div>
+              ) : (
+                <div className="mono">Probe failed: {probeRes.error}</div>
+              )}
             </div>
           )}
           <span className="muted">
@@ -250,7 +362,9 @@ export function CameraFeedPanel({
       <div className="card">
         <div className="card-title">
           <span>Add / Update Camera Feed</span>
-          <Camera size={15} />
+          <button className="btn" onClick={prepareNewCameraForm} style={{ padding: '4px 9px', fontSize: 12 }}>
+            <Camera size={13} /> New Camera
+          </button>
         </div>
         <div className="grid-2">
           <label className="field">
@@ -323,9 +437,11 @@ export function CameraFeedPanel({
           </button>
         </div>
 
-        {statusMsg && <div className="pill ok">{statusMsg}</div>}
+        {statusMsg && (
+          <div className={`pill ${statusMsg.isError ? 'err' : 'ok'}`}>{statusMsg.text}</div>
+        )}
 
-        {probeRes && (
+        {!activeCam && probeRes && (
           <div className={`pill ${probeRes.reachable ? 'ok' : 'err'}`} style={{ borderRadius: 8, padding: 10 }}>
             {probeRes.reachable ? (
               <div className="mono">
