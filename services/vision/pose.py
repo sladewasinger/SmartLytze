@@ -400,7 +400,7 @@ def select_pointing_arm(
 class TemporalPoseFilter:
     """Thread-safe per-camera EMA smoother for 3D landmarks and pointing ray to suppress jitter."""
 
-    def __init__(self, landmark_alpha: float = 0.45, ray_alpha: float = 0.30, reset_gap_sec: float = 0.65):
+    def __init__(self, landmark_alpha: float = 0.55, ray_alpha: float = 0.45, reset_gap_sec: float = 0.65):
         self.landmark_alpha = landmark_alpha
         self.ray_alpha = ray_alpha
         self.reset_gap_sec = reset_gap_sec

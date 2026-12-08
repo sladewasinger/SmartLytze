@@ -1188,7 +1188,7 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
         const actionMode = targetLight?.actionOverride ?? room.clapAction;
         const clapCountMatches = !clapGated || step.activeClapCount === requiredClaps;
 
-        if (selectedEntityId && clapCountMatches && stableFrames >= 8 && nowMs - prevGlobalToggle > 4000) {
+        if (selectedEntityId && clapCountMatches && stableFrames >= 4 && nowMs - prevGlobalToggle > 4000) {
           globalLastToggleAt.set(cooldownKey, nowMs);
           stableFrames = 0;
           // Consume clap window BEFORE awaiting HA so concurrent ticks/tabs cannot double-fire on one clap burst
@@ -1241,7 +1241,7 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
       // Skip frame if vision worker is temporarily busy
     } finally {
       if (!closed && socket.readyState === 1) {
-        timer = setTimeout(() => void tick(), 150);
+        timer = setTimeout(() => void tick(), 100);
       }
     }
   };
