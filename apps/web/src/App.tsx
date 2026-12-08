@@ -263,6 +263,12 @@ export function App() {
       ws.onopen = () => {
         retryMs = 1000;
         setApiOnline(true);
+        ws.send(
+          JSON.stringify({
+            inferenceEnabled: inferenceRef.current,
+            clapGated: clapGatedRef.current,
+          }),
+        );
       };
       ws.onmessage = (evt) => {
         try {
@@ -1052,6 +1058,7 @@ export function App() {
                 <CameraFeedPanel
                   room={activeRoom}
                   selectedCameraId={selectedCameraId}
+                  streamActive={mobilePane !== '3d'}
                   onSelectCamera={setSelectedCameraId}
                   onRoomUpdated={(updated) => {
                     setActiveRoom(updated);

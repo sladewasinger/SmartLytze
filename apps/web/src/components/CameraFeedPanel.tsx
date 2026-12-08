@@ -5,6 +5,7 @@ import type { CameraConfig, RoomConfig } from '@smartlytze/contracts';
 interface Props {
   room: RoomConfig;
   selectedCameraId: string | null;
+  streamActive?: boolean;
   onSelectCamera: (id: string) => void;
   onRoomUpdated: (room: RoomConfig) => void;
 }
@@ -27,6 +28,7 @@ interface ProbeResult {
 export function CameraFeedPanel({
   room,
   selectedCameraId,
+  streamActive = true,
   onSelectCamera,
   onRoomUpdated,
 }: Props) {
@@ -60,17 +62,40 @@ export function CameraFeedPanel({
   const activeCam: CameraConfig | undefined =
     room.cameras.find((c) => c.id === selectedCameraId) ?? room.cameras[0];
 
-  // Explicitly tear down MJPEG HTTP connection on camera/overlay change or unmount
-  // to avoid exhausting Chromium's 6-connection HTTP/1.1 pool.
+  const mjpegUrl = activeCam
+    ? `/api/cameras/${encodeURIComponent(activeCam.id)}/stream.mjpeg?overlay=${overlay}&t=${streamRetryTick}`
+    : '';
+
+  // Clear stale stream error whenever camera, overlay, retry tick, or visibility changes
   useEffect(() => {
     setStreamError(false);
+  }, [mjpegUrl, streamActive]);
+
+  // Manage MJPEG img src imperatively so React StrictMode double-effects and mobile pane
+  // switches cleanly tear down and restore the stream without falsely tripping onError.
+  useEffect(() => {
     const imgEl = mjpegImgRef.current;
-    return () => {
+    if (!streamActive || !mjpegUrl || streamError) {
       if (imgEl) {
-        imgEl.src = '';
+        imgEl.onerror = null;
+        imgEl.removeAttribute('src');
       }
+      return;
+    }
+    if (!imgEl) return;
+
+    let active = true;
+    imgEl.onerror = () => {
+      if (active) setStreamError(true);
     };
-  }, [activeCam?.id, overlay, streamRetryTick]);
+    imgEl.src = mjpegUrl;
+
+    return () => {
+      active = false;
+      imgEl.onerror = null;
+      imgEl.removeAttribute('src');
+    };
+  }, [mjpegUrl, streamActive, streamError]);
 
   useEffect(() => {
     if (!activeCam) {
@@ -310,11 +335,8 @@ export function CameraFeedPanel({
           ) : (
             <img
               ref={mjpegImgRef}
-              key={`${activeCam.id}:${overlay}:${streamRetryTick}`}
               className="preview-img"
-              src={`/api/cameras/${encodeURIComponent(activeCam.id)}/stream.mjpeg?overlay=${overlay}&t=${streamRetryTick}`}
               alt="Live proxied camera preview"
-              onError={() => setStreamError(true)}
             />
           )}
           <div className="row">

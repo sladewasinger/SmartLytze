@@ -397,7 +397,13 @@ app.get('/api/cameras/:cameraId/stream.mjpeg', async (req, reply) => {
   const qs = new URLSearchParams(req.query as Record<string, string>).toString();
   const url = `/cameras/${encodeURIComponent(cameraId)}/stream.mjpeg${qs ? `?${qs}` : ''}`;
   const ac = new AbortController();
-  req.raw.on('close', () => ac.abort());
+  let nodeStream: Readable | null = null;
+  // Listen on reply.raw (response socket), NOT req.raw — in Node 16+, req.raw emits 'close'
+  // immediately after GET headers are parsed, which would abort the stream before sending bytes.
+  reply.raw.on('close', () => {
+    ac.abort();
+    nodeStream?.destroy();
+  });
 
   let res = await visionFetch(url, { signal: ac.signal });
   if (res.status === 404 && (await ensureCameraSynced(cameraId))) {
@@ -406,8 +412,7 @@ app.get('/api/cameras/:cameraId/stream.mjpeg', async (req, reply) => {
   if (!res.ok || !res.body) return reply.code(res.status).send('Stream unavailable');
   reply.header('content-type', res.headers.get('content-type') || 'multipart/x-mixed-replace; boundary=frame');
   reply.header('cache-control', 'no-store');
-  const nodeStream = Readable.fromWeb(res.body as unknown as import('stream/web').ReadableStream);
-  req.raw.on('close', () => nodeStream.destroy());
+  nodeStream = Readable.fromWeb(res.body as unknown as import('stream/web').ReadableStream);
   return reply.send(nodeStream);
 });
 
