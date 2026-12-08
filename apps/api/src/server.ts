@@ -176,6 +176,25 @@ app.get('/api/health', async () => {
   return { ok: true, api: 'ready', vision: visionHealth };
 });
 
+app.get('/api/pose/status', async (_req, reply) => {
+  const res = await visionFetch('/pose/status', { signal: AbortSignal.timeout(3000) });
+  return reply.code(res.status).send(await safeParseJson(res));
+});
+
+app.post('/api/pose/model', async (req, reply) => {
+  const body = z
+    .object({ variant: z.enum(['lite', 'full', 'heavy']) })
+    .safeParse(req.body);
+  if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
+  const res = await visionFetch('/pose/model', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(130000),
+    body: JSON.stringify(body.data),
+  });
+  return reply.code(res.status).send(await safeParseJson(res));
+});
+
 // ---------------- Rooms ----------------
 
 app.get('/api/rooms', async () => {

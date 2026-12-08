@@ -67,6 +67,11 @@ export function SettingsPanel({
   const [replayIdx, setReplayIdx] = useState(0);
   const [playingReplay, setPlayingReplay] = useState(false);
 
+  const [poseVariant, setPoseVariant] = useState<'lite' | 'full' | 'heavy'>('full');
+  const [poseDownloaded, setPoseDownloaded] = useState<string[]>([]);
+  const [busyPoseModel, setBusyPoseModel] = useState(false);
+  const [poseModelMsg, setPoseModelMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
   const loadReplays = async () => {
     try {
       const res = await fetch('/api/replays');
@@ -93,7 +98,24 @@ export function SettingsPanel({
         // Ignore transient HA config load errors
       }
     };
+    const loadPose = async () => {
+      try {
+        const res = await fetch('/api/pose/status');
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          if (data.modelVariant === 'lite' || data.modelVariant === 'full' || data.modelVariant === 'heavy') {
+            setPoseVariant(data.modelVariant);
+          }
+          if (Array.isArray(data.downloadedVariants)) {
+            setPoseDownloaded(data.downloadedVariants);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
     void loadHa();
+    void loadPose();
     void loadReplays();
     return () => {
       cancelled = true;
@@ -129,6 +151,30 @@ export function SettingsPanel({
     }, 150);
     return () => window.clearInterval(id);
   }, [playingReplay, activeReplay]);
+
+  const handleSelectPoseModel = async (variant: 'lite' | 'full' | 'heavy') => {
+    setBusyPoseModel(true);
+    setPoseModelMsg(null);
+    try {
+      const res = await fetch('/api/pose/model', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ variant }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setPoseModelMsg({ ok: false, text: data.detail ?? JSON.stringify(data.error ?? data) });
+        return;
+      }
+      setPoseVariant(variant);
+      if (Array.isArray(data.downloadedVariants)) setPoseDownloaded(data.downloadedVariants);
+      setPoseModelMsg({ ok: true, text: `Switched pose tracker to "${variant}" model.` });
+    } catch (err) {
+      setPoseModelMsg({ ok: false, text: `Model switch failed: ${String(err)}` });
+    } finally {
+      setBusyPoseModel(false);
+    }
+  };
 
   const handleSaveHa = async () => {
     setBusyHa(true);
@@ -361,6 +407,43 @@ export function SettingsPanel({
             ? 'Safe Test Mode logs which light would be controlled without switching real devices.'
             : 'Live Mode sends real Turn On / Turn Off / Toggle commands to Home Assistant.'}
         </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>Pose Tracking Model</span>
+          <span className="pill ok">{poseVariant.toUpperCase()}</span>
+        </div>
+        <div className="muted">
+          Higher-tier models handle arms crossing in front of your torso and B&amp;W night vision
+          much better (first switch downloads once to <code>data/models/</code>).
+        </div>
+        <div className="row">
+          {(
+            [
+              { id: 'lite', label: 'Lite (Fastest)' },
+              { id: 'full', label: 'Full (Recommended)' },
+              { id: 'heavy', label: 'Heavy (Best Cross-Body)' },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`btn ${poseVariant === opt.id ? 'primary' : ''}`}
+              disabled={busyPoseModel}
+              onClick={() => void handleSelectPoseModel(opt.id)}
+            >
+              {busyPoseModel && poseVariant !== opt.id ? opt.label : opt.label}
+              {poseDownloaded.includes(opt.id) ? ' ✓' : ''}
+            </button>
+          ))}
+        </div>
+        {busyPoseModel && (
+          <div className="muted">Downloading / loading MediaPipe model... (takes a few seconds first time)</div>
+        )}
+        {poseModelMsg && (
+          <div className={`pill ${poseModelMsg.ok ? 'ok' : 'err'}`}>{poseModelMsg.text}</div>
+        )}
       </div>
 
       <div className="card">

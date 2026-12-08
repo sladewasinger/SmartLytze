@@ -176,6 +176,29 @@ def health() -> dict[str, Any]:
     }
 
 
+class PoseModelRequest(BaseModel):
+    variant: str = "full"
+
+
+@app.get("/pose/status")
+def get_pose_status() -> dict[str, Any]:
+    return pose_estimator.status()
+
+
+@app.post("/pose/model")
+def set_pose_model(req: PoseModelRequest) -> dict[str, Any]:
+    try:
+        ok = pose_estimator.set_model_variant(req.variant, allow_download=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(
+            status_code=500,
+            detail=pose_estimator.status().get("error") or "Failed to load pose model",
+        )
+    return pose_estimator.status()
+
+
 @app.post("/pose/download-model")
 def download_pose_model() -> dict[str, Any]:
     ok = pose_estimator.ensure_loaded(allow_download=True)

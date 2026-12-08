@@ -16,10 +16,37 @@ from capture import default_sim_intrinsics, look_at_room_to_camera
 
 logger = logging.getLogger("smartlytze.vision.pose")
 
-MODEL_URL = (
-    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
-    "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
-)
+POSE_MODEL_URLS: dict[str, str] = {
+    "lite": (
+        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+        "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+    ),
+    "full": (
+        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+        "pose_landmarker_full/float16/latest/pose_landmarker_full.task"
+    ),
+    "heavy": (
+        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+        "pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task"
+    ),
+}
+MODEL_URL = POSE_MODEL_URLS["full"]
+
+
+def _enhance_low_contrast_ir(bgr: np.ndarray) -> np.ndarray:
+    """Apply gentle CLAHE contrast boost on monochrome/IR frames so arms crossing the torso stand out."""
+    if bgr.ndim != 3 or bgr.shape[2] != 3:
+        return bgr
+    # Subsample to cheaply check if frame is grayscale / IR night vision
+    sample = bgr[::16, ::16]
+    diff_rg = float(np.mean(np.abs(sample[:, :, 2].astype(np.int16) - sample[:, :, 1].astype(np.int16))))
+    diff_gb = float(np.mean(np.abs(sample[:, :, 1].astype(np.int16) - sample[:, :, 0].astype(np.int16))))
+    if (diff_rg + diff_gb) < 8.0:
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enhanced = clahe.apply(gray)
+        return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
+    return bgr
 
 # Standard 33 MediaPipe Pose skeleton connections (subset for clean drawing)
 POSE_CONNECTIONS = [
@@ -33,9 +60,11 @@ POSE_CONNECTIONS = [
 class PoseEstimator:
     """Thread-safe MediaPipe PoseLandmarker supporting VIDEO mode per camera + IMAGE fallback."""
 
-    def __init__(self, model_dir: str):
+    def __init__(self, model_dir: str, variant: str | None = None):
         self.model_dir = model_dir
-        self.model_path = os.path.join(model_dir, "pose_landmarker_lite.task")
+        requested = (variant or os.environ.get("POSE_MODEL", "full")).strip().lower()
+        self.model_variant = requested if requested in POSE_MODEL_URLS else "full"
+        self.model_path = self._path_for_variant(self.model_variant)
         self._image_landmarker: Any = None
         self._video_landmarkers: dict[str, Any] = {}
         self._camera_locks: dict[str, threading.Lock] = {}
@@ -44,6 +73,9 @@ class PoseEstimator:
         self._lock = threading.Lock()
         self._download_lock = threading.Lock()
         self._cache: dict[str, tuple[float, int | None, dict[str, Any] | None]] = {}
+
+    def _path_for_variant(self, variant: str) -> str:
+        return os.path.join(self.model_dir, f"pose_landmarker_{variant}.task")
 
     def _create_landmarker(self, video_mode: bool) -> Any:
         import mediapipe as mp
@@ -58,19 +90,20 @@ class PoseEstimator:
             base_options=base_opts,
             running_mode=mode,
             num_poses=1,
-            min_pose_detection_confidence=0.60,
-            min_pose_presence_confidence=0.60,
-            min_tracking_confidence=0.55,
+            min_pose_detection_confidence=0.55,
+            min_pose_presence_confidence=0.55,
+            min_tracking_confidence=0.50,
         )
         return mp.tasks.vision.PoseLandmarker.create_from_options(opts)
 
-    def _download_model_atomic(self) -> None:
+    def _download_model_atomic(self, variant: str, target_path: str) -> None:
         os.makedirs(self.model_dir, exist_ok=True)
-        tmp_path = f"{self.model_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        url = POSE_MODEL_URLS[variant]
+        tmp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
-            with urllib.request.urlopen(MODEL_URL, timeout=60) as resp, open(tmp_path, "wb") as out:
+            with urllib.request.urlopen(url, timeout=120) as resp, open(tmp_path, "wb") as out:
                 shutil.copyfileobj(resp, out)
-            os.replace(tmp_path, self.model_path)
+            os.replace(tmp_path, target_path)
         finally:
             if os.path.exists(tmp_path):
                 try:
@@ -78,22 +111,59 @@ class PoseEstimator:
                 except OSError:
                     pass
 
+    def set_model_variant(self, variant: str, allow_download: bool = True) -> bool:
+        cleaned = variant.strip().lower()
+        if cleaned not in POSE_MODEL_URLS:
+            raise ValueError(f"Unsupported pose model variant '{variant}'. Choose lite, full, or heavy.")
+        target_path = self._path_for_variant(cleaned)
+        if not os.path.exists(target_path):
+            if not allow_download:
+                return False
+            with self._download_lock:
+                if not os.path.exists(target_path):
+                    try:
+                        self._download_model_atomic(cleaned, target_path)
+                    except Exception as exc:
+                        with self._lock:
+                            self._load_error = f"Model download failed ({cleaned}): {exc}"
+                        return False
+        self.close_all()
+        with self._lock:
+            self.model_variant = cleaned
+            self.model_path = target_path
+            self._load_error = None
+        return self.ensure_loaded(allow_download=False)
+
     def ensure_loaded(self, allow_download: bool = False) -> bool:
         with self._lock:
             if self._image_landmarker is not None:
                 return True
+            variant = self.model_variant
+            target_path = self.model_path
 
-        if not os.path.exists(self.model_path):
-            if not allow_download:
-                return False
-            with self._download_lock:
-                if not os.path.exists(self.model_path):
-                    try:
-                        self._download_model_atomic()
-                    except Exception as exc:
-                        with self._lock:
-                            self._load_error = f"Model download failed: {exc}"
-                        return False
+        if not os.path.exists(target_path):
+            if allow_download:
+                with self._download_lock:
+                    if not os.path.exists(target_path):
+                        try:
+                            self._download_model_atomic(variant, target_path)
+                        except Exception as exc:
+                            with self._lock:
+                                self._load_error = f"Model download failed: {exc}"
+                            return False
+            else:
+                # Gracefully fall back to any already-downloaded model variant on disk
+                fallback_found: tuple[str, str] | None = None
+                for cand in ("full", "heavy", "lite"):
+                    cand_path = self._path_for_variant(cand)
+                    if os.path.exists(cand_path):
+                        fallback_found = (cand, cand_path)
+                        break
+                if fallback_found is None:
+                    return False
+                with self._lock:
+                    self.model_variant, self.model_path = fallback_found
+                    target_path = self.model_path
 
         with self._lock:
             if self._image_landmarker is not None:
@@ -104,10 +174,10 @@ class PoseEstimator:
                 return True
             except Exception as exc:
                 self._load_error = str(exc)
-                if allow_download and os.path.exists(self.model_path):
+                if allow_download and os.path.exists(target_path):
                     # Remove potentially corrupt/truncated model file so next download retries cleanly
                     try:
-                        os.remove(self.model_path)
+                        os.remove(target_path)
                     except OSError:
                         pass
                 return False
@@ -157,9 +227,15 @@ class PoseEstimator:
             loaded = self._image_landmarker is not None or len(self._video_landmarkers) > 0
             trackers = list(self._video_landmarkers.keys())
             err = self._load_error
+            variant = self.model_variant
+            model_path = self.model_path
+        downloaded = [v for v in POSE_MODEL_URLS if os.path.exists(self._path_for_variant(v))]
         return {
-            "modelPresent": os.path.exists(self.model_path),
-            "modelPath": self.model_path,
+            "modelVariant": variant,
+            "availableVariants": list(POSE_MODEL_URLS.keys()),
+            "downloadedVariants": downloaded,
+            "modelPresent": os.path.exists(model_path),
+            "modelPath": model_path,
             "loaded": loaded,
             "videoTrackers": trackers,
             "error": err,
@@ -185,13 +261,14 @@ class PoseEstimator:
         import mediapipe as mp
 
         h, w = bgr.shape[:2]
-        if w > 640:
-            scale = 640.0 / w
-            resized = cv2.resize(bgr, (640, int(round(h * scale))), interpolation=cv2.INTER_AREA)
+        if w > 960:
+            scale = 960.0 / w
+            resized = cv2.resize(bgr, (960, int(round(h * scale))), interpolation=cv2.INTER_AREA)
         else:
             resized = bgr
 
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        enhanced = _enhance_low_contrast_ir(resized)
+        rgb = cv2.cvtColor(enhanced, cv2.COLOR_BGR2RGB)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
         if camera_id:
@@ -325,12 +402,14 @@ def _is_plausible_human_pose(
 def select_pointing_arm(
     room_landmarks: list[list[float]],
     image_landmarks: list[list[float]] | None = None,
-    min_elbow_angle_deg: float = 128.0,
-    min_visibility: float = 0.35,
+    min_elbow_angle_deg: float = 110.0,
+    min_visibility: float = 0.25,
 ) -> dict[str, Any] | None:
     """
-    Evaluate both left (11,13,15) and right (12,14,16) arms and select only the most
-    obviously extended, raised pointing arm. Resting arms hanging at the user's side are rejected.
+    Evaluate both left (11,13,15) and right (12,14,16) arms and select the most clearly
+    extended, raised pointing arm—including cross-body pointing where the elbow bends
+    slightly more (~110-128 deg) and wrist visibility drops against the torso.
+    Resting arms hanging at the user's side are rejected.
     """
     arms = [
         ("left", 11, 13, 15),
@@ -347,7 +426,8 @@ def select_pointing_arm(
             vis_sh = float(image_landmarks[sh_idx][2])
             vis_el = float(image_landmarks[el_idx][2])
             vis_wr = float(image_landmarks[wr_idx][2])
-            if min(vis_sh, vis_el, vis_wr) < min_visibility:
+            # Shoulder should be clear (>= 0.35), while cross-body elbow/wrist can dip to 0.25
+            if vis_sh < max(0.35, min_visibility) or min(vis_el, vis_wr) < min_visibility:
                 continue
             avg_vis = (vis_sh + vis_el + vis_wr) / 3.0
 
@@ -363,7 +443,7 @@ def select_pointing_arm(
         len_forearm = float(np.linalg.norm(forearm))
         len_reach = float(np.linalg.norm(sh_to_wr))
 
-        if len_upper < 0.12 or len_forearm < 0.12 or len_reach < 0.30:
+        if len_upper < 0.10 or len_forearm < 0.10 or len_reach < 0.24:
             continue
 
         # Elbow interior angle: 180 deg = straight arm, < 90 deg = sharply bent
@@ -376,18 +456,26 @@ def select_pointing_arm(
         reach_dir = sh_to_wr / len_reach
 
         # Reject arms hanging downward / resting by the side
-        if forearm_dir[2] < -0.45 or reach_dir[2] < -0.52:
+        if forearm_dir[2] < -0.50 or reach_dir[2] < -0.55:
             continue
+
+        # Blend shoulder->wrist slightly when elbow is moderately bent (typical of cross-body pointing)
+        if elbow_angle_deg < 140.0:
+            blended = forearm_dir * 0.70 + reach_dir * 0.30
+            b_norm = float(np.linalg.norm(blended))
+            aim_dir = blended / b_norm if b_norm > 1e-6 else forearm_dir
+        else:
+            aim_dir = forearm_dir
 
         # Higher score for straighter arm, higher elevation, and higher visibility
         extension_score = (elbow_angle_deg - min_elbow_angle_deg) / (180.0 - min_elbow_angle_deg)
-        elevation_score = max(0.0, float(reach_dir[2]) + 0.52)
+        elevation_score = max(0.0, float(reach_dir[2]) + 0.55)
         score = extension_score * 1.4 + elevation_score * 1.3 + avg_vis * 0.5
 
         candidate = {
             "arm": arm_name,
             "origin": [round(float(v), 4) for v in wr],
-            "direction": [round(float(v), 5) for v in forearm_dir],
+            "direction": [round(float(v), 5) for v in aim_dir],
             "elbowAngleDeg": round(elbow_angle_deg, 1),
             "score": round(score, 4),
         }

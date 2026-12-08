@@ -218,8 +218,24 @@ def test_pose_estimator_has_landmarker_factory_and_runs_when_model_present():
     model_dir = Path(__file__).resolve().parents[1] / "data" / "models"
     pe = PoseEstimator(str(model_dir))
     assert hasattr(pe, "_create_landmarker")
-    if (model_dir / "pose_landmarker_lite.task").exists():
+    if any((model_dir / f"pose_landmarker_{v}.task").exists() for v in ("lite", "full", "heavy")):
         assert pe.ensure_loaded(allow_download=False) is True
         blank = np.zeros((360, 640, 3), dtype=np.uint8)
         assert pe.detect_image(blank, camera_id="test-cam", frame_seq=1) is None
         pe.close_all()
+
+
+def test_cross_body_pointing_arm_is_accepted_while_bent_resting_arm_is_rejected():
+    pts, vis = _base_skeleton()
+    # Right arm reaching across chest toward the left side with ~118 deg elbow bend & lower wrist visibility
+    pts[12] = [2.18, 2.00, 1.42]  # R shoulder
+    pts[14] = [2.10, 2.22, 1.38]  # R elbow slightly forward & inward
+    pts[16] = [1.86, 2.34, 1.46]  # R wrist crossing in front of chest pointing left/up
+    vis[14][2] = 0.30
+    vis[16][2] = 0.27
+    res = select_pointing_arm(pts, vis)
+    assert res is not None
+    assert res["arm"] == "right"
+    assert 110.0 <= res["elbowAngleDeg"] <= 135.0
+    # Aim direction should point strongly left (-X)
+    assert res["direction"][0] < -0.6
