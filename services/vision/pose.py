@@ -45,6 +45,25 @@ class PoseEstimator:
         self._download_lock = threading.Lock()
         self._cache: dict[str, tuple[float, int | None, dict[str, Any] | None]] = {}
 
+    def _create_landmarker(self, video_mode: bool) -> Any:
+        import mediapipe as mp
+
+        base_opts = mp.tasks.BaseOptions(model_asset_path=self.model_path)
+        mode = (
+            mp.tasks.vision.RunningMode.VIDEO
+            if video_mode
+            else mp.tasks.vision.RunningMode.IMAGE
+        )
+        opts = mp.tasks.vision.PoseLandmarkerOptions(
+            base_options=base_opts,
+            running_mode=mode,
+            num_poses=1,
+            min_pose_detection_confidence=0.60,
+            min_pose_presence_confidence=0.60,
+            min_tracking_confidence=0.55,
+        )
+        return mp.tasks.vision.PoseLandmarker.create_from_options(opts)
+
     def _download_model_atomic(self) -> None:
         os.makedirs(self.model_dir, exist_ok=True)
         tmp_path = f"{self.model_path}.{os.getpid()}.{threading.get_ident()}.tmp"

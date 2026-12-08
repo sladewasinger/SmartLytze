@@ -210,3 +210,16 @@ def test_steady_loud_sound_does_not_false_trigger_claps():
         t += 0.02
     assert triggered is False
     assert det.is_inference_active(t) is False
+
+
+def test_pose_estimator_has_landmarker_factory_and_runs_when_model_present():
+    from pose import PoseEstimator
+
+    model_dir = Path(__file__).resolve().parents[1] / "data" / "models"
+    pe = PoseEstimator(str(model_dir))
+    assert hasattr(pe, "_create_landmarker")
+    if (model_dir / "pose_landmarker_lite.task").exists():
+        assert pe.ensure_loaded(allow_download=False) is True
+        blank = np.zeros((360, 640, 3), dtype=np.uint8)
+        assert pe.detect_image(blank, camera_id="test-cam", frame_seq=1) is None
+        pe.close_all()
