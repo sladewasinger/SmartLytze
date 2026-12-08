@@ -1,14 +1,16 @@
-FROM node:22-slim
+FROM node:22.14-slim AS build
 
 WORKDIR /app
-COPY package.json ./
+COPY package.json package-lock.json ./
 COPY packages/contracts/package.json packages/contracts/
 COPY apps/api/package.json apps/api/
-RUN npm install --workspace=@smartlytze/contracts --workspace=@smartlytze/api --include-workspace-root
+COPY apps/web/package.json apps/web/
+RUN npm ci
 
 COPY tsconfig.base.json ./
 COPY packages/contracts packages/contracts
 COPY apps/api apps/api
+COPY configs/example-room.json configs/example-room.json
 RUN npm run build --workspace=@smartlytze/contracts && npm run build --workspace=@smartlytze/api
 
 EXPOSE 3001

@@ -1,5 +1,6 @@
 # Dependencies & virtualenvs
 node_modules/
+.venv/
 services/vision/.venv/
 __pycache__/
 *.pyc
@@ -11,7 +12,10 @@ dist/
 # Local runtime state, secrets, SQLite DB & downloaded models
 data/
 .env
+.env.*
+!.env.example
 
 # Logs & caches
 .pytest_cache/
 *.log
+*.tmp
