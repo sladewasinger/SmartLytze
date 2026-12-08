@@ -1,0 +1,192 @@
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "vision"))
+
+from audio import ClapConfig, ThreeClapDetector  # noqa: E402
+from capture import default_sim_intrinsics, look_at_room_to_camera  # noqa: E402
+from pose import TemporalPoseFilter, floor_anchor_localize, select_pointing_arm  # noqa: E402
+
+
+def _base_skeleton():
+    pts = [[2.0, 2.0, 1.0] for _ in range(33)]
+    # Left arm resting straight down by side
+    pts[11] = [1.82, 2.0, 1.42]  # L shoulder
+    pts[13] = [1.80, 2.0, 1.14]  # L elbow
+    pts[15] = [1.79, 2.0, 0.86]  # L wrist
+    # Right arm resting straight down by side
+    pts[12] = [2.18, 2.0, 1.42]  # R shoulder
+    pts[14] = [2.20, 2.0, 1.14]  # R elbow
+    pts[16] = [2.21, 2.0, 0.86]  # R wrist
+    vis = [[500.0, 400.0, 0.95] for _ in range(33)]
+    return pts, vis
+
+
+def test_resting_arms_do_not_trigger_pointing():
+    pts, vis = _base_skeleton()
+    assert select_pointing_arm(pts, vis) is None
+
+
+def test_left_arm_pointing_selected_while_right_arm_rests():
+    pts, vis = _base_skeleton()
+    # Raise and extend left arm forward/upward
+    pts[13] = [1.82, 2.25, 1.54]
+    pts[15] = [1.82, 2.50, 1.66]
+    res = select_pointing_arm(pts, vis)
+    assert res is not None
+    assert res["arm"] == "left"
+    assert res["elbowAngleDeg"] >= 165.0
+
+
+def test_right_arm_pointing_selected_over_bent_left_arm():
+    pts, vis = _base_skeleton()
+    # Left arm bent at 90 degrees
+    pts[13] = [1.82, 2.25, 1.42]
+    pts[15] = [1.82, 2.25, 1.68]
+    # Right arm straight and raised
+    pts[14] = [2.18, 2.26, 1.55]
+    pts[16] = [2.18, 2.52, 1.68]
+    res = select_pointing_arm(pts, vis)
+    assert res is not None
+    assert res["arm"] == "right"
+
+
+def test_temporal_pose_filter_reduces_ray_jitter():
+    pts, _ = _base_skeleton()
+    filt = TemporalPoseFilter(landmark_alpha=0.45, ray_alpha=0.25)
+    raw_dirs = [
+        [0.0, 0.90, 0.4359],
+        [0.18, 0.88, 0.44],
+        [-0.16, 0.89, 0.43],
+        [0.14, 0.89, 0.43],
+    ]
+    smoothed_x = []
+    for i, d in enumerate(raw_dirs):
+        n = np.linalg.norm(d)
+        dn = (np.array(d) / n).tolist()
+        _, sr = filt.smooth(
+            "cam-1",
+            pts,
+            {"arm": "right", "origin": [2.2, 2.5, 1.7], "direction": dn},
+            now_sec=1.0 + i * 0.1,
+        )
+        assert sr is not None
+        smoothed_x.append(sr["direction"][0])
+
+    # Smoothed x swings should be much smaller than raw +/- 0.18 spikes
+    assert max(abs(x) for x in smoothed_x) < 0.08
+
+
+def test_three_clap_detector_triggers_on_three_claps_and_ignores_steady_noise():
+    cfg = ClapConfig(sample_rate=16000, chunk_samples=320, min_gap_sec=0.14, max_gap_sec=0.95)
+    det = ThreeClapDetector(cfg)
+    rng = np.random.default_rng(42)
+
+    # 1. Steady background noise should NOT trigger
+    t = 0.0
+    for _ in range(40):
+        noise = rng.normal(0.0, 0.01, size=320).astype(np.float32)
+        assert det.process_pcm(noise, t) is False
+        t += 0.02
+
+    # 2. Three distinct sharp claps 0.30s apart SHOULD trigger on the 3rd clap
+    triggered = False
+    for clap_i in range(3):
+        clap_chunk = rng.normal(0.0, 0.28, size=320).astype(np.float32)
+        res = det.process_pcm(clap_chunk, t)
+        if clap_i < 2:
+            assert res is False
+        else:
+            triggered = res
+        t += 0.02
+        # Quiet gap between claps
+        for _ in range(14):
+            quiet = rng.normal(0.0, 0.008, size=320).astype(np.float32)
+            assert det.process_pcm(quiet, t) is False
+            t += 0.02
+
+    assert triggered is True
+    assert det.is_inference_active(t) is True
+    assert det.is_inference_active(t + 5.5) is False
+    det.trigger_manual_test(t + 6.0)
+    assert det.is_inference_active(t + 6.1) is True
+    det.consume_window()
+    assert det.is_inference_active(t + 6.1) is False
+
+
+def test_multi_clap_override_counts_distinguish_two_and_three_claps():
+    det = ThreeClapDetector(ClapConfig(sample_rate=16000, chunk_samples=320))
+    det.configure([2, 3], 6.0)
+    rng = np.random.default_rng(7)
+
+    # Warm up noise floor
+    t = 0.0
+    for _ in range(25):
+        det.process_pcm(rng.normal(0.0, 0.008, size=320).astype(np.float32), t)
+        t += 0.02
+
+    # 2 claps followed by silence >= 0.55s should fire with active_clap_count == 2
+    for _ in range(2):
+        det.process_pcm(rng.normal(0.0, 0.25, size=320).astype(np.float32), t)
+        t += 0.02
+        for _ in range(10):
+            det.process_pcm(rng.normal(0.0, 0.008, size=320).astype(np.float32), t)
+            t += 0.02
+
+    fired_two = False
+    for _ in range(30):
+        if det.process_pcm(rng.normal(0.0, 0.008, size=320).astype(np.float32), t):
+            fired_two = True
+            break
+        t += 0.02
+
+    assert fired_two is True
+    assert det.active_clap_count(t) == 2
+    assert det.status(t)["listenWindowSec"] == 6.0
+
+
+def test_calibrated_floor_anchor_preserves_facing_toward_camera():
+    # Camera on South wall (y=0.2) looking North (+Y) into the room
+    cam_pos = np.array([2.4, 0.2, 2.0])
+    target = np.array([2.4, 3.0, 1.0])
+    R, t_vec = look_at_room_to_camera(cam_pos, target)
+    K, dist = default_sim_intrinsics(1280, 720)
+
+    # Person standing at (2.4, 2.5) facing the camera (nose closer to camera => z_cam < 0)
+    cam_rel = np.zeros((33, 3), dtype=np.float64)
+    cam_rel[0] = [0.0, -0.70, -0.18]   # nose forward toward camera (z < 0)
+    cam_rel[11] = [0.18, -0.45, 0.0]   # left shoulder (right in image)
+    cam_rel[12] = [-0.18, -0.45, 0.0]  # right shoulder (left in image)
+    cam_rel[14] = [-0.20, -0.45, -0.25]  # right elbow reaching toward camera
+    cam_rel[16] = [-0.20, -0.45, -0.50]  # right wrist reaching toward camera
+    cam_rel[27] = [0.14, 0.90, 0.0]    # left ankle
+    cam_rel[28] = [-0.14, 0.90, 0.0]   # right ankle
+    cam_rel[29] = [0.14, 0.96, 0.05]   # left heel
+    cam_rel[30] = [-0.14, 0.96, 0.05]  # right heel
+    cam_rel[31] = [0.14, 0.98, -0.14]  # left toe pointing toward camera
+    cam_rel[32] = [-0.14, 0.98, -0.14] # right toe pointing toward camera
+
+    # Project feet placed at room (2.4, 2.5, 0.0) into camera pixels
+    import cv2
+    rvec, _ = cv2.Rodrigues(R)
+    true_room_pts = (R.T @ cam_rel.T).T + np.array([2.4, 2.5, 0.98])
+    proj, _ = cv2.projectPoints(true_room_pts, rvec, t_vec, K, dist)
+    img_lms = [[float(x), float(y), 0.95] for x, y in proj.reshape(-1, 2)]
+
+    room_lms, method = floor_anchor_localize(
+        img_lms,
+        cam_rel.tolist(),
+        K.tolist(),
+        dist.tolist(),
+        R.tolist(),
+        t_vec.tolist(),
+        room_dimensions=[4.8, 3.9, 2.5],
+    )
+    assert method == "floor_anchor"
+    # Nose and extended right wrist MUST be closer to the South camera (smaller Y) than shoulders!
+    assert room_lms[0][1] < room_lms[12][1]
+    assert room_lms[16][1] < room_lms[14][1] < room_lms[12][1]
+    # Head MUST be above ankles (+Z up)
+    assert room_lms[0][2] > room_lms[27][2] + 1.0

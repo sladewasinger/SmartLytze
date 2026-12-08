@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "roomId": "living-room",
+  "name": "Living Room (Example)",
+  "units": "m",
+  "axes": "right-handed-z-up",
+  "dimensions": [4.8, 3.9, 2.5],
+  "acceptanceHalfAngleDeg": 12,
+  "dryRun": true,
+  "cameras": [
+    {
+      "id": "cam-sim-1",
+      "name": "Simulated Test Camera",
+      "sourceType": "simulated",
+      "streamSecretRef": "cam-sim-1",
+      "hasSecret": true,
+      "calibrationId": null,
+      "audioTriggerEnabled": false,
+      "enabled": true
+    }
+  ],
+  "lights": [
+    {
+      "id": "ceiling-center",
+      "name": "Main Ceiling Fixture",
+      "entityId": "light.living_room_main",
+      "shape": "sphere",
+      "center": [2.4, 1.95, 2.42],
+      "radius": 0.25,
+      "enabled": true
+    },
+    {
+      "id": "floor-lamp",
+      "name": "Corner Floor Lamp",
+      "entityId": "light.living_room_corner_lamp",
+      "shape": "box",
+      "center": [0.45, 3.45, 1.45],
+      "size": [0.35, 0.35, 0.45],
+      "enabled": true
+    },
+    {
+      "id": "kitchen-pendant",
+      "name": "Bar Pendant",
+      "entityId": "light.living_room_pendant",
+      "shape": "sphere",
+      "center": [4.1, 1.1, 2.05],
+      "radius": 0.22,
+      "enabled": true
+    }
+  ]
+}

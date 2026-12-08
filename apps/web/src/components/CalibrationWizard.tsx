@@ -1,0 +1,1083 @@
+import { useEffect, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { Camera, Download, RefreshCw, Sparkles, Upload } from 'lucide-react';
+import type {
+  BoardWallPlacement,
+  CalibrationProfile,
+  CharucoBoardSpec,
+  RoomConfig,
+  WallId,
+} from '@smartlytze/contracts';
+import { computeWallBoardGeometry } from '@smartlytze/contracts';
+import { NumberInput } from './NumberInput';
+
+/**
+ * Given 4 normalized [0..1] image corners and a calibrated camera (K, distCoeffs),
+ * undistorts the 4 corners, interpolates straight lines in undistorted camera space,
+ * and re-distorts them back into pixel space so the SVG wall box curves with the lens.
+ */
+function buildCurvedQuadSvgPoints(
+  quad: Array<[number, number]>,
+  cal: CalibrationProfile | null,
+): string {
+  if (!cal || !cal.cameraMatrix || cal.distCoeffs.length < 4) {
+    return quad.map(([x, y]) => `${x * 1000},${y * 1000}`).join(' ');
+  }
+
+  const w = cal.imageWidth || 1920;
+  const h = cal.imageHeight || 1080;
+  const fx = cal.cameraMatrix[0][0];
+  const cx = cal.cameraMatrix[0][2];
+  const fy = cal.cameraMatrix[1][1];
+  const cy = cal.cameraMatrix[1][2];
+  const k1 = cal.distCoeffs[0] ?? 0;
+  const k2 = cal.distCoeffs[1] ?? 0;
+  const p1 = cal.distCoeffs[2] ?? 0;
+  const p2 = cal.distCoeffs[3] ?? 0;
+  const k3 = cal.distCoeffs[4] ?? 0;
+
+  const undistort = (nx: number, ny: number): [number, number] => {
+    const x0 = (nx * w - cx) / fx;
+    const y0 = (ny * h - cy) / fy;
+    let x = x0;
+    let y = y0;
+    for (let i = 0; i < 15; i++) {
+      const r2 = Math.min(x * x + y * y, 2.5);
+      const radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+      if (radial < 0.25) break;
+      const dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x);
+      const dy = p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
+      const nxNext = (x0 - dx) / radial;
+      const nyNext = (y0 - dy) / radial;
+      x = 0.5 * x + 0.5 * nxNext;
+      y = 0.5 * y + 0.5 * nyNext;
+    }
+    return [x, y];
+  };
+
+  const distortToSvg = (x: number, y: number): [number, number] => {
+    const r2 = x * x + y * y;
+    const radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+    const xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x);
+    const yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
+    const u = (fx * xd + cx) / w;
+    const v = (fy * yd + cy) / h;
+    return [u * 1000, v * 1000];
+  };
+
+  const undistCorners = quad.map(([nx, ny]) => undistort(nx, ny));
+  const steps = 16;
+  const out: string[] = [];
+
+  for (let i = 0; i < 4; i++) {
+    const a = undistCorners[i];
+    const b = undistCorners[(i + 1) % 4];
+    for (let s = 0; s < steps; s++) {
+      const t = s / steps;
+      const x = a[0] * (1 - t) + b[0] * t;
+      const y = a[1] * (1 - t) + b[1] * t;
+      const [sx, sy] = distortToSvg(x, y);
+      if (Number.isFinite(sx) && Number.isFinite(sy)) {
+        out.push(`${sx.toFixed(1)},${sy.toFixed(1)}`);
+      }
+    }
+  }
+  return out.join(' ');
+}
+
+interface DetectedSample {
+  id: string;
+  cornerCount: number;
+  totalCorners: number;
+  corners2d: number[][];
+  cornerIds: number[];
+  imageWidth: number;
+  imageHeight: number;
+  coverageBbox: number[] | null;
+  previewJpegB64?: string;
+  previewUrl?: string | null;
+  imageFile?: string;
+}
+
+interface Props {
+  room: RoomConfig;
+  selectedCameraId: string | null;
+  calibrations: CalibrationProfile[];
+  boardSpec: CharucoBoardSpec;
+  onChangeBoardSpec: (spec: CharucoBoardSpec) => void;
+  wallPlacement: BoardWallPlacement;
+  onChangeWallPlacement: (placement: BoardWallPlacement) => void;
+  onCalibrationsUpdated: () => void;
+}
+
+export function CalibrationWizard({
+  room,
+  selectedCameraId,
+  calibrations,
+  boardSpec,
+  onChangeBoardSpec,
+  wallPlacement,
+  onChangeWallPlacement,
+  onCalibrationsUpdated,
+}: Props) {
+  const activeCam = room.cameras.find((c) => c.id === selectedCameraId) ?? room.cameras[0];
+  const activeCal = calibrations.find((c) => c.cameraId === activeCam?.id) ?? null;
+  const effectiveCalId = activeCal?.calibrationId ?? (activeCam ? `cal-${activeCam.id}` : null);
+
+  const [samples, setSamples] = useState<DetectedSample[]>([]);
+  const [sampleErrors, setSampleErrors] = useState<Record<number, number>>({});
+  const [extMethod, setExtMethod] = useState<'corners' | 'board'>('corners');
+  const [snapUrl, setSnapUrl] = useState<string | null>(null);
+  const [snapSize, setSnapSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
+  // Normalized [0..1] coords for [Top-Left, Top-Right, Bottom-Right, Bottom-Left]
+  const [wallQuad, setWallQuad] = useState<Array<[number, number]>>([
+    [0.2, 0.2],
+    [0.8, 0.2],
+    [0.8, 0.8],
+    [0.2, 0.8],
+  ]);
+  const [clickStepIdx, setClickStepIdx] = useState<number | null>(null);
+  const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
+  const svgOverlayRef = useRef<SVGSVGElement | null>(null);
+
+  const [extPreviewB64, setExtPreviewB64] = useState<string | null>(null);
+  const [extPreviewUrl, setExtPreviewUrl] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; title: string } | null>(null);
+  const [lastAttemptB64, setLastAttemptB64] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!effectiveCalId) return;
+    let cancelled = false;
+    setExtPreviewB64(null);
+    setLastAttemptB64(null);
+    setLightboxImage(null);
+
+    fetch(`/api/calibrations/${encodeURIComponent(effectiveCalId)}/assets`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((assets) => {
+        if (cancelled || !assets) return;
+        const loadedSamples: DetectedSample[] = Array.isArray(assets.samples) ? assets.samples : [];
+        setSamples(loadedSamples);
+
+        const errMap: Record<number, number> = {};
+        loadedSamples.forEach((s: DetectedSample & { rmsErrorPx?: number | null }, idx: number) => {
+          if (typeof s.rmsErrorPx === 'number' && Number.isFinite(s.rmsErrorPx)) {
+            errMap[idx] = s.rmsErrorPx;
+          }
+        });
+        setSampleErrors(errMap);
+
+        setExtPreviewUrl(assets.extrinsicsPreviewUrl ?? null);
+        setSnapUrl(assets.wallSnapshotUrl ?? null);
+
+        if (
+          Array.isArray(assets.extrinsicsMeta?.wallQuad) &&
+          assets.extrinsicsMeta.wallQuad.length === 4
+        ) {
+          setWallQuad(assets.extrinsicsMeta.wallQuad);
+        }
+        if (assets.extrinsicsMeta?.method === 'corners' || assets.extrinsicsMeta?.method === 'board') {
+          setExtMethod(assets.extrinsicsMeta.method);
+        }
+      })
+      .catch(() => {
+        // ignore asset fetch errors
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveCalId]);
+
+  const [squareMmText, setSquareMmText] = useState(
+    String(Number((boardSpec.squareLengthM * 1000).toFixed(2))),
+  );
+  const [markerMmText, setMarkerMmText] = useState(
+    String(Number((boardSpec.markerLengthM * 1000).toFixed(2))),
+  );
+  const [wallOffsetMText, setWallOffsetMText] = useState(
+    String(Number(wallPlacement.wallOffsetM.toFixed(3))),
+  );
+
+  useEffect(() => {
+    const expectedSq = Number((boardSpec.squareLengthM * 1000).toFixed(2));
+    if (parseFloat(squareMmText) !== expectedSq) {
+      setSquareMmText(String(expectedSq));
+    }
+    const expectedMk = Number((boardSpec.markerLengthM * 1000).toFixed(2));
+    if (parseFloat(markerMmText) !== expectedMk) {
+      setMarkerMmText(String(expectedMk));
+    }
+  }, [boardSpec.squareLengthM, boardSpec.markerLengthM]);
+
+  useEffect(() => {
+    const expectedOff = Number(wallPlacement.wallOffsetM.toFixed(3));
+    if (parseFloat(wallOffsetMText) !== expectedOff) {
+      setWallOffsetMText(String(expectedOff));
+    }
+  }, [wallPlacement.wallOffsetM]);
+
+  const boardPngUrl = `/api/charuco/board.png?squaresX=${boardSpec.squaresX}&squaresY=${boardSpec.squaresY}&squareLengthM=${boardSpec.squareLengthM}&markerLengthM=${boardSpec.markerLengthM}&dictionary=${boardSpec.dictionary}`;
+
+  const captureIntrinsicsSample = async () => {
+    if (!activeCam) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      if (activeCam.sourceType === 'simulated') {
+        await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'charuco_intrinsics',
+            sampleIndex: samples.length,
+            roomDimensions: room.dimensions,
+            boardSpec,
+          }),
+        });
+      }
+
+      const res = await fetch('/api/calibration/intrinsics/detect', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          cameraId: activeCam.id,
+          calibrationId: effectiveCalId ?? undefined,
+          boardSpec,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail ?? 'Detection failed');
+      if (!data.detected) {
+        setLastAttemptB64(data.previewJpegB64 ?? null);
+        setError(
+          `Found ${data.markerCount ?? 0} markers and ${data.cornerCount} corners (need >= 6). Lower laptop screen brightness to reduce bloom/glare, or move the screen slightly closer.`,
+        );
+        return;
+      }
+      setLastAttemptB64(null);
+      setSamples((prev) => [
+        ...prev,
+        {
+          id: data.sampleId ?? `${Date.now()}-${prev.length}`,
+          cornerCount: data.cornerCount,
+          totalCorners: data.totalCorners,
+          corners2d: data.corners2d,
+          cornerIds: data.cornerIds,
+          imageWidth: data.imageWidth,
+          imageHeight: data.imageHeight,
+          coverageBbox: data.coverageBbox,
+          previewJpegB64: data.previewJpegB64,
+          previewUrl: data.previewUrl ?? null,
+          imageFile: data.imageFile,
+        },
+      ]);
+      setMessage(`Captured sample with ${data.cornerCount}/${data.totalCorners} ChArUco corners.`);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadIntrinsics = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || !activeCam) return;
+    setBusy(true);
+    setError(null);
+    try {
+      for (const file of Array.from(files)) {
+        const b64 = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.readAsDataURL(file);
+        });
+        const res = await fetch('/api/calibration/intrinsics/detect', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            cameraId: activeCam.id,
+            calibrationId: effectiveCalId ?? undefined,
+            boardSpec,
+            imageB64: b64,
+          }),
+        });
+        const data = await res.json();
+        if (res.ok && data.detected) {
+          setSamples((prev) => [
+            ...prev,
+            {
+              id: data.sampleId ?? `${Date.now()}-${Math.random()}`,
+              cornerCount: data.cornerCount,
+              totalCorners: data.totalCorners,
+              corners2d: data.corners2d,
+              cornerIds: data.cornerIds,
+              imageWidth: data.imageWidth,
+              imageHeight: data.imageHeight,
+              coverageBbox: data.coverageBbox,
+              previewJpegB64: data.previewJpegB64,
+              previewUrl: data.previewUrl ?? null,
+              imageFile: data.imageFile,
+            },
+          ]);
+        }
+      }
+    } finally {
+      setBusy(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleSolveIntrinsics = async () => {
+    if (!activeCam || samples.length < 3) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await fetch('/api/calibration/intrinsics/solve', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          roomId: room.roomId,
+          cameraId: activeCam.id,
+          boardSpec,
+          imageWidth: samples[0].imageWidth,
+          imageHeight: samples[0].imageHeight,
+          samples: samples.map((s) => ({
+            id: s.id,
+            cornerCount: s.cornerCount,
+            totalCorners: s.totalCorners,
+            corners2d: s.corners2d,
+            cornerIds: s.cornerIds,
+            imageWidth: s.imageWidth,
+            imageHeight: s.imageHeight,
+            coverageBbox: s.coverageBbox,
+            imageFile: s.imageFile,
+            previewJpegB64: s.imageFile ? undefined : s.previewJpegB64,
+          })),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail ?? JSON.stringify(data.error ?? data));
+      const errMap: Record<number, number> = {};
+      for (const item of data.perSampleErrors ?? []) {
+        errMap[item.sampleIndex] = item.rmsErrorPx;
+      }
+      setSampleErrors(errMap);
+      onCalibrationsUpdated();
+      setMessage(
+        `Intrinsics solved! RMS error = ${data.profile.intrinsicsRmsErrorPx} px across ${data.profile.intrinsicsSampleCount} samples.`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSolveExtrinsics = async (uploadedB64?: string) => {
+    if (!activeCam || !activeCal) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const geom = computeWallBoardGeometry(room.dimensions, wallPlacement, boardSpec);
+      if (activeCam.sourceType === 'simulated' && !uploadedB64) {
+        await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'charuco_extrinsics',
+            roomDimensions: room.dimensions,
+            boardSpec,
+            boardTopLeftRoom: geom.topLeft,
+            rightDirRoom: geom.rightDir,
+            upDirRoom: geom.upDir,
+            simCamPos: [0.45, 0.35, Math.min(room.dimensions[2] - 0.25, 2.25)],
+          }),
+        });
+      }
+
+      const res = await fetch('/api/calibration/extrinsics/solve', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          roomId: room.roomId,
+          cameraId: activeCam.id,
+          calibrationId: activeCal.calibrationId,
+          wallPlacement,
+          boardSpec,
+          imageB64: uploadedB64,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail ?? JSON.stringify(data.error ?? data));
+      setExtPreviewB64(data.previewJpegB64);
+      onCalibrationsUpdated();
+      setMessage(
+        `Extrinsics solved! Camera at (${data.profile.extrinsics.cameraPositionRoom.join(', ')})m, PnP error ${data.profile.extrinsics.reprojectionErrorPx} px.`,
+      );
+      if (activeCam.sourceType === 'simulated') {
+        await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'room_walkthrough', roomDimensions: room.dimensions }),
+        });
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGrabWallSnapshot = () => {
+    if (!activeCam) return;
+    setError(null);
+    setSnapUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/frame.jpg?overlay=none&t=${Date.now()}`);
+  };
+
+  const getNormalizedPointer = (e: ReactPointerEvent<SVGSVGElement>): [number, number] | null => {
+    const svg = svgOverlayRef.current;
+    if (!svg) return null;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    return [nx, ny];
+  };
+
+  const handleSvgPointerDown = (e: ReactPointerEvent<SVGSVGElement>) => {
+    const pt = getNormalizedPointer(e);
+    if (!pt) return;
+
+    // If user is in sequential click-all-4 mode, place the next corner directly
+    if (clickStepIdx !== null) {
+      setWallQuad((prev) => prev.map((c, idx) => (idx === clickStepIdx ? pt : c)));
+      setClickStepIdx((prev) => (prev === null || prev >= 3 ? null : prev + 1));
+      return;
+    }
+
+    // Otherwise grab the nearest handle within radius, or move nearest corner
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    wallQuad.forEach(([cx, cy], idx) => {
+      const d = Math.hypot(cx - pt[0], cy - pt[1]);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = idx;
+      }
+    });
+    setDraggingCorner(bestIdx);
+    setWallQuad((prev) => prev.map((c, idx) => (idx === bestIdx ? pt : c)));
+    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+  };
+
+  const handleSvgPointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
+    if (draggingCorner === null) return;
+    const pt = getNormalizedPointer(e);
+    if (!pt) return;
+    setWallQuad((prev) => prev.map((c, idx) => (idx === draggingCorner ? pt : c)));
+  };
+
+  const handleSvgPointerUp = () => {
+    setDraggingCorner(null);
+  };
+
+  const handleSolveFromWallCorners = async () => {
+    if (!activeCam || !activeCal) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const fullW = activeCal.imageWidth || snapSize.w;
+      const fullH = activeCal.imageHeight || snapSize.h;
+      const imagePoints2d = wallQuad.map(([nx, ny]) => [
+        Number((nx * fullW).toFixed(2)),
+        Number((ny * fullH).toFixed(2)),
+      ]);
+      const res = await fetch('/api/calibration/extrinsics/solve-points', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          roomId: room.roomId,
+          cameraId: activeCam.id,
+          calibrationId: activeCal.calibrationId,
+          wall: wallPlacement.wall,
+          imagePoints2d,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail ?? JSON.stringify(data.error ?? data));
+      setExtPreviewB64(data.previewJpegB64);
+      onCalibrationsUpdated();
+      setMessage(
+        `Camera located at (${data.profile.extrinsics.cameraPositionRoom.join(', ')})m (fit error ${data.profile.extrinsics.reprojectionErrorPx} px).`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMarkStale = async () => {
+    if (!activeCal) return;
+    await fetch(`/api/calibrations/${encodeURIComponent(activeCal.calibrationId)}/mark-stale`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reason: 'Camera moved or resolution changed' }),
+    });
+    onCalibrationsUpdated();
+  };
+
+  if (!activeCam) {
+    return (
+      <div className="card">
+        <div className="muted">Add or select a camera first in the Cameras & Feed tab.</div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div className="card">
+        <div className="card-title">
+          <span>Step 1 — Print or Display Pattern ({activeCam.name})</span>
+          <a className="btn" href={boardPngUrl} download="charuco-board.png">
+            <Download size={14} /> Download PNG
+          </a>
+        </div>
+        <div className="muted">
+          Print flat on cardboard or display fullscreen on a tablet/laptop, then measure one black
+          square with a ruler and enter its exact size below.
+        </div>
+        <div className="grid-2">
+          <label className="field">
+            Measured Square Width (mm)
+            <input
+              type="text"
+              inputMode="decimal"
+              value={squareMmText}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setSquareMmText(raw);
+                const sqMm = parseFloat(raw);
+                if (Number.isFinite(sqMm) && sqMm > 0) {
+                  const mkMm = Number((sqMm * 0.75).toFixed(2));
+                  setMarkerMmText(String(mkMm));
+                  onChangeBoardSpec({
+                    ...boardSpec,
+                    squareLengthM: Number((sqMm / 1000).toFixed(6)),
+                    markerLengthM: Number((mkMm / 1000).toFixed(6)),
+                  });
+                }
+              }}
+              onBlur={() => {
+                const sqMm = parseFloat(squareMmText);
+                if (!Number.isFinite(sqMm) || sqMm <= 0) {
+                  setSquareMmText(String(Number((boardSpec.squareLengthM * 1000).toFixed(2))));
+                }
+              }}
+            />
+          </label>
+          <label className="field">
+            Inner Marker Width (mm)
+            <input
+              type="text"
+              inputMode="decimal"
+              value={markerMmText}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setMarkerMmText(raw);
+                const mkMm = parseFloat(raw);
+                if (Number.isFinite(mkMm) && mkMm > 0) {
+                  onChangeBoardSpec({
+                    ...boardSpec,
+                    markerLengthM: Number((mkMm / 1000).toFixed(6)),
+                  });
+                }
+              }}
+              onBlur={() => {
+                const mkMm = parseFloat(markerMmText);
+                if (!Number.isFinite(mkMm) || mkMm <= 0) {
+                  setMarkerMmText(String(Number((boardSpec.markerLengthM * 1000).toFixed(2))));
+                }
+              }}
+            />
+          </label>
+        </div>
+        <details>
+          <summary className="details-summary">Pattern Grid &amp; Dictionary (Advanced)</summary>
+          <div className="grid-3" style={{ marginTop: 8 }}>
+            <label className="field">
+              Columns
+              <NumberInput
+                integer
+                min={3}
+                max={15}
+                value={boardSpec.squaresX}
+                onChange={(val) => onChangeBoardSpec({ ...boardSpec, squaresX: val })}
+              />
+            </label>
+            <label className="field">
+              Rows
+              <NumberInput
+                integer
+                min={3}
+                max={15}
+                value={boardSpec.squaresY}
+                onChange={(val) => onChangeBoardSpec({ ...boardSpec, squaresY: val })}
+              />
+            </label>
+            <label className="field">
+              Dictionary
+              <select
+                value={boardSpec.dictionary}
+                onChange={(e) =>
+                  onChangeBoardSpec({
+                    ...boardSpec,
+                    dictionary: e.target.value as CharucoBoardSpec['dictionary'],
+                  })
+                }
+              >
+                <option value="DICT_4X4_50">DICT_4X4_50</option>
+                <option value="DICT_4X4_100">DICT_4X4_100</option>
+                <option value="DICT_5X5_100">DICT_5X5_100</option>
+                <option value="DICT_6X6_250">DICT_6X6_250</option>
+              </select>
+            </label>
+          </div>
+        </details>
+        <img
+          src={boardPngUrl}
+          alt="Printable ChArUco Board"
+          className="preview-img"
+          style={{ maxHeight: 160, objectFit: 'contain', background: '#fff' }}
+        />
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>
+            Step 2 — Lens Calibration
+            {samples.length > 0
+              ? ` (${samples.length} saved snapshots)`
+              : activeCal
+                ? ` (saved from ${activeCal.intrinsicsSampleCount} snapshots)`
+                : ' (0 snapshots)'}
+          </span>
+          {activeCal && (
+            <span className={`pill ${activeCal.stale ? 'warn' : 'ok'}`}>
+              {activeCal.stale ? 'Needs Recalibration' : 'Lens Ready'}
+            </span>
+          )}
+        </div>
+        <div className="muted">
+          Hold the pattern at different angles across the camera view and capture 15+ snapshots
+          (minimum 3 to test), then click Solve Lens.
+        </div>
+
+        <div className="row">
+          <button className="btn primary" disabled={busy} onClick={() => void captureIntrinsicsSample()}>
+            <Sparkles size={14} /> Capture Snapshot
+          </button>
+          <label className="btn" style={{ cursor: 'pointer' }}>
+            <Upload size={14} /> Upload Photos
+            <input type="file" accept="image/*" multiple hidden onChange={handleUploadIntrinsics} />
+          </label>
+          <button
+            className="btn success"
+            disabled={busy || samples.length < 3}
+            onClick={() => void handleSolveIntrinsics()}
+          >
+            Solve Lens ({samples.length}/3+ min)
+          </button>
+        </div>
+
+        {lastAttemptB64 && (
+          <div>
+            <div className="muted" style={{ marginBottom: 4 }}>
+              Last snapshot seen by detector:
+            </div>
+            <img
+              className="preview-img"
+              src={`data:image/jpeg;base64,${lastAttemptB64}`}
+              alt="Last ChArUco detection attempt"
+            />
+          </div>
+        )}
+
+        {samples.length > 0 && (
+          <div className="sample-strip">
+            {samples.map((s, idx) => {
+              const imgSrc = s.previewJpegB64
+                ? `data:image/jpeg;base64,${s.previewJpegB64}`
+                : (s.previewUrl ?? '');
+              const title = `Sample #${idx + 1} (${s.cornerCount}/${s.totalCorners} corners${sampleErrors[idx] !== undefined ? ` • ${sampleErrors[idx]}px` : ''})`;
+              return (
+                <div key={s.id} className="sample-card">
+                  {imgSrc ? (
+                    <img
+                      src={imgSrc}
+                      alt={`Sample ${idx + 1}`}
+                      title="Click to inspect full-size"
+                      style={{ cursor: 'zoom-in' }}
+                      onClick={() => setLightboxImage({ src: imgSrc, title })}
+                    />
+                  ) : (
+                    <div
+                      className="muted"
+                      style={{ height: 74, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                    >
+                      No preview
+                    </div>
+                  )}
+                  <div className="row" style={{ justifyContent: 'space-between' }}>
+                    <span>#{idx + 1}: {s.cornerCount}c</span>
+                    {sampleErrors[idx] !== undefined && <span>{sampleErrors[idx]}px</span>}
+                  </div>
+                  <button
+                    className="btn danger"
+                    style={{ padding: '2px 6px', fontSize: 11, minHeight: 26 }}
+                    onClick={() => {
+                      setSamples((prev) => prev.filter((item) => item.id !== s.id));
+                      setSampleErrors({});
+                      if (effectiveCalId) {
+                        void fetch(
+                          `/api/calibrations/${encodeURIComponent(effectiveCalId)}/samples/${encodeURIComponent(s.id)}`,
+                          { method: 'DELETE' },
+                        );
+                      }
+                    }}
+                  >
+                    Remove
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {activeCal && (
+          <details>
+            <summary className="details-summary">Technical Lens Details (RMS {activeCal.intrinsicsRmsErrorPx}px)</summary>
+            <div className="mono muted" style={{ marginTop: 6, wordBreak: 'break-all' }}>
+              K = [{activeCal.cameraMatrix.map((r) => `[${r.map((v) => v.toFixed(1)).join(', ')}]`).join(', ')}]
+            </div>
+          </details>
+        )}
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>Step 3 — Locate Camera in Room</span>
+          {activeCal && (
+            <button className="btn" onClick={() => void handleMarkStale()}>
+              <RefreshCw size={13} /> Reset
+            </button>
+          )}
+        </div>
+
+        <div className="segmented">
+          <button
+            type="button"
+            className={`seg-btn ${extMethod === 'corners' ? 'active' : ''}`}
+            onClick={() => setExtMethod('corners')}
+          >
+            Click 4 Wall Corners (Easy)
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${extMethod === 'board' ? 'active' : ''}`}
+            onClick={() => setExtMethod('board')}
+          >
+            ChArUco Board
+          </button>
+        </div>
+
+        <label className="field">
+          Which Wall Are You Looking At?
+          <select
+            value={wallPlacement.wall}
+            onChange={(e) =>
+              onChangeWallPlacement({ ...wallPlacement, wall: e.target.value as WallId })
+            }
+          >
+            <option value="north_ymax">North Wall (Opposite Camera • Y = {room.dimensions[1]}m)</option>
+            <option value="south_y0">South Wall (Y = 0m)</option>
+            <option value="west_x0">West Wall (Left • X = 0m)</option>
+            <option value="east_xmax">East Wall (Right • X = {room.dimensions[0]}m)</option>
+          </select>
+        </label>
+
+        {extMethod === 'corners' ? (
+          <>
+            <div className="muted">
+              Grab a snapshot of the room, then drag the 4 numbered corners onto that wall&apos;s{' '}
+              <b>1: Top-Left</b>, <b>2: Top-Right</b>, <b>3: Bottom-Right</b>, and{' '}
+              <b>4: Bottom-Left</b> corners (or click <b>Click 1→4 in Order</b>).
+            </div>
+
+            <div className="row">
+              <button className="btn" onClick={handleGrabWallSnapshot}>
+                <Camera size={14} /> {snapUrl ? 'Refresh Snapshot' : 'Grab Snapshot'}
+              </button>
+              <button
+                className={`btn ${clickStepIdx !== null ? 'primary' : ''}`}
+                disabled={!snapUrl}
+                onClick={() => setClickStepIdx(clickStepIdx !== null ? null : 0)}
+              >
+                {clickStepIdx !== null
+                  ? `Click corner #${clickStepIdx + 1} (${['Top-Left', 'Top-Right', 'Bottom-Right', 'Bottom-Left'][clickStepIdx]})`
+                  : 'Click 1→4 in Order'}
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy || !activeCal || !snapUrl}
+                onClick={() => void handleSolveFromWallCorners()}
+              >
+                Locate Camera from 4 Corners
+              </button>
+            </div>
+
+            {snapUrl && (
+              <div
+                style={{
+                  position: 'relative',
+                  width: '100%',
+                  borderRadius: 8,
+                  overflow: 'hidden',
+                  border: '1px solid var(--border)',
+                  touchAction: 'none',
+                }}
+              >
+                <img
+                  src={snapUrl}
+                  alt="Room wall snapshot"
+                  style={{ width: '100%', display: 'block', userSelect: 'none' }}
+                  draggable={false}
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth > 0) {
+                      setSnapSize({ w: img.naturalWidth, h: img.naturalHeight });
+                    }
+                  }}
+                />
+                <svg
+                  ref={svgOverlayRef}
+                  viewBox="0 0 1000 1000"
+                  preserveAspectRatio="none"
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    width: '100%',
+                    height: '100%',
+                    cursor: clickStepIdx !== null ? 'crosshair' : 'grab',
+                  }}
+                  onPointerDown={handleSvgPointerDown}
+                  onPointerMove={handleSvgPointerMove}
+                  onPointerUp={handleSvgPointerUp}
+                  onPointerCancel={handleSvgPointerUp}
+                >
+                  <polygon
+                    points={buildCurvedQuadSvgPoints(wallQuad, activeCal)}
+                    fill="rgba(56, 189, 248, 0.16)"
+                    stroke="#38bdf8"
+                    strokeWidth="4"
+                  />
+                  {wallQuad.map(([x, y], idx) => {
+                    const labels = ['1 TL', '2 TR', '3 BR', '4 BL'];
+                    const isNext = clickStepIdx === idx;
+                    return (
+                      <g key={idx}>
+                        <circle
+                          cx={x * 1000}
+                          cy={y * 1000}
+                          r={isNext ? 22 : 17}
+                          fill={isNext ? '#22c55e' : '#0284c7'}
+                          stroke="#ffffff"
+                          strokeWidth="3"
+                        />
+                        <text
+                          x={x * 1000}
+                          y={y * 1000 - 24}
+                          textAnchor="middle"
+                          fill="#ffffff"
+                          fontSize="26"
+                          fontWeight="700"
+                          stroke="#0b0f17"
+                          strokeWidth="6"
+                          paintOrder="stroke"
+                        >
+                          {labels[idx]}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="muted">
+              Place the pattern flat against a wall—or closer to the camera on a table/stand parallel
+              to that wall—enter its distances from the wall, left corner, and floor (shown as a red
+              box in 3D), then click Locate Camera.
+            </div>
+
+            <div className="grid-3">
+              <label className="field">
+                Horizontal from Left Corner (m)
+                <NumberInput
+                  min={0}
+                  max={20}
+                  decimals={3}
+                  value={wallPlacement.horizontalFromCornerM}
+                  onChange={(val) =>
+                    onChangeWallPlacement({ ...wallPlacement, horizontalFromCornerM: val })
+                  }
+                />
+              </label>
+              <label className="field">
+                Height Above Floor (m)
+                <NumberInput
+                  min={0}
+                  max={10}
+                  decimals={3}
+                  value={wallPlacement.heightAboveFloorM}
+                  onChange={(val) =>
+                    onChangeWallPlacement({ ...wallPlacement, heightAboveFloorM: val })
+                  }
+                />
+              </label>
+              <label className="field">
+                Distance Out From Wall (m)
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={wallOffsetMText}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setWallOffsetMText(raw);
+                    const m = parseFloat(raw);
+                    if (Number.isFinite(m) && m >= 0) {
+                      onChangeWallPlacement({
+                        ...wallPlacement,
+                        wallOffsetM: Number(m.toFixed(4)),
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const m = parseFloat(wallOffsetMText);
+                    if (!Number.isFinite(m) || m < 0) {
+                      setWallOffsetMText(String(Number(wallPlacement.wallOffsetM.toFixed(3))));
+                    }
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="row">
+              <button
+                className="btn primary"
+                disabled={busy || !activeCal}
+                onClick={() => void handleSolveExtrinsics()}
+              >
+                Locate Camera from Feed
+              </button>
+              <label className="btn" style={{ cursor: activeCal ? 'pointer' : 'not-allowed' }}>
+                <Upload size={14} /> Upload Wall Snapshot
+                <input
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  disabled={!activeCal}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => void handleSolveExtrinsics(String(reader.result));
+                    reader.readAsDataURL(file);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
+          </>
+        )}
+
+        {(extPreviewB64 || extPreviewUrl) && (
+          <div>
+            <div className="muted" style={{ marginBottom: 4 }}>
+              Saved Room Wireframe Verification (click to enlarge):
+            </div>
+            <img
+              className="preview-img"
+              style={{ cursor: 'zoom-in' }}
+              src={extPreviewB64 ? `data:image/jpeg;base64,${extPreviewB64}` : (extPreviewUrl ?? '')}
+              alt="Extrinsics room projection verification"
+              onClick={() =>
+                setLightboxImage({
+                  src: extPreviewB64
+                    ? `data:image/jpeg;base64,${extPreviewB64}`
+                    : (extPreviewUrl ?? ''),
+                  title: 'Room Wireframe Verification',
+                })
+              }
+            />
+          </div>
+        )}
+
+        {activeCal?.extrinsics && (
+          <div className="mono" style={{ fontSize: 12 }}>
+            Camera Pose: ({activeCal.extrinsics.cameraPositionRoom.join(', ')}) m • Error:{' '}
+            {activeCal.extrinsics.reprojectionErrorPx} px
+          </div>
+        )}
+      </div>
+
+      {message && <div className="pill ok">{message}</div>}
+      {error && <div className="pill err">{error}</div>}
+
+      {lightboxImage && (
+        <div
+          onClick={() => setLightboxImage(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 100,
+            background: 'rgba(5, 8, 15, 0.86)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 20,
+            gap: 10,
+            cursor: 'zoom-out',
+          }}
+        >
+          <div style={{ color: '#e5e7eb', fontSize: 14, fontWeight: 600 }}>
+            {lightboxImage.title} — click anywhere to close
+          </div>
+          <img
+            src={lightboxImage.src}
+            alt={lightboxImage.title}
+            style={{
+              maxWidth: '94vw',
+              maxHeight: '84vh',
+              borderRadius: 10,
+              border: '1px solid var(--border)',
+              boxShadow: '0 20px 50px rgba(0, 0, 0, 0.6)',
+            }}
+          />
+        </div>
+      )}
+    </>
+  );
+}

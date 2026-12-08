@@ -1,0 +1,441 @@
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+
+ARUCO_DICTS: dict[str, int] = {
+    "DICT_4X4_50": cv2.aruco.DICT_4X4_50,
+    "DICT_4X4_100": cv2.aruco.DICT_4X4_100,
+    "DICT_5X5_100": cv2.aruco.DICT_5X5_100,
+    "DICT_6X6_250": cv2.aruco.DICT_6X6_250,
+}
+
+
+@dataclass
+class BoardSpec:
+    squares_x: int = 7
+    squares_y: int = 5
+    square_length_m: float = 0.12
+    marker_length_m: float = 0.09
+    dictionary: str = "DICT_4X4_50"
+
+
+def build_charuco(spec: BoardSpec) -> tuple[cv2.aruco.CharucoBoard, cv2.aruco.CharucoDetector]:
+    dict_id = ARUCO_DICTS.get(spec.dictionary, cv2.aruco.DICT_4X4_50)
+    aruco_dict = cv2.aruco.getPredefinedDictionary(dict_id)
+    board = cv2.aruco.CharucoBoard(
+        (spec.squares_x, spec.squares_y),
+        spec.square_length_m,
+        spec.marker_length_m,
+        aruco_dict,
+    )
+    det_params = cv2.aruco.DetectorParameters()
+    # Allow smaller markers (e.g. laptop screen across the room on 1080p wide-angle cameras)
+    det_params.minMarkerPerimeterRate = 0.012
+    det_params.maxMarkerPerimeterRate = 4.0
+    det_params.adaptiveThreshWinSizeMin = 3
+    det_params.adaptiveThreshWinSizeMax = 53
+    det_params.adaptiveThreshWinSizeStep = 6
+    det_params.polygonalApproxAccuracyRate = 0.05
+    det_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+
+    charuco_params = cv2.aruco.CharucoParameters()
+    charuco_params.tryRefineMarkers = True
+
+    detector = cv2.aruco.CharucoDetector(board, charuco_params, det_params)
+    return board, detector
+
+
+def render_board_png(spec: BoardSpec, px_per_square: int = 160, margin_px: int = 40) -> bytes:
+    board, _ = build_charuco(spec)
+    w = spec.squares_x * px_per_square + margin_px * 2
+    h = spec.squares_y * px_per_square + margin_px * 2
+    img = board.generateImage((w, h), marginSize=margin_px, borderBits=1)
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        raise RuntimeError("Failed to encode ChArUco PNG")
+    return buf.tobytes()
+
+
+def encode_jpeg_b64(bgr: np.ndarray, quality: int = 82) -> str:
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        raise RuntimeError("Failed to encode JPEG")
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def detect_charuco_corners(
+    bgr: np.ndarray,
+    spec: BoardSpec,
+    draw_overlay: bool = True,
+) -> dict[str, Any]:
+    board, detector = build_charuco(spec)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+
+    # Multi-pass detection: raw grayscale, then CLAHE + gamma-darkened passes for bright screens/glare
+    passes: list[np.ndarray] = [gray]
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+
+    charuco_corners, charuco_ids, marker_corners, marker_ids = detector.detectBoard(gray)
+    best_count = 0 if charuco_corners is None else int(len(charuco_corners))
+
+    if best_count < 6:
+        gamma_dark = np.clip(((gray.astype(np.float32) / 255.0) ** 1.9) * 255.0, 0, 255).astype(np.uint8)
+        passes.extend([clahe.apply(gray), gamma_dark, clahe.apply(gamma_dark)])
+        for alt in passes[1:]:
+            cc, ci, mc, mi = detector.detectBoard(alt)
+            cnt = 0 if cc is None else int(len(cc))
+            if cnt > best_count:
+                charuco_corners, charuco_ids, marker_corners, marker_ids = cc, ci, mc, mi
+                best_count = cnt
+                if best_count >= 12:
+                    break
+
+    vis = bgr.copy()
+    corner_count = best_count
+    marker_count = 0 if marker_corners is None else int(len(marker_corners))
+    total_possible = (spec.squares_x - 1) * (spec.squares_y - 1)
+
+    corners_list: list[list[float]] = []
+    ids_list: list[int] = []
+    coverage_bbox: list[float] | None = None
+
+    if draw_overlay and marker_corners is not None and len(marker_corners) > 0:
+        for idx_m, mc in enumerate(marker_corners):
+            poly = np.round(np.asarray(mc).reshape(-1, 2)).astype(np.int32)
+            if len(poly) >= 4:
+                cv2.polylines(vis, [poly], True, (56, 189, 248), 2, cv2.LINE_AA)
+                if marker_ids is not None and idx_m < len(marker_ids):
+                    mid_val = int(np.asarray(marker_ids).reshape(-1)[idx_m])
+                    cv2.putText(
+                        vis,
+                        str(mid_val),
+                        tuple(poly[0]),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        (56, 189, 248),
+                        1,
+                        cv2.LINE_AA,
+                    )
+
+    if charuco_corners is not None and charuco_ids is not None and corner_count > 0:
+        pts = np.asarray(charuco_corners, dtype=np.float32).reshape(-1, 2)
+        ids = np.asarray(charuco_ids).reshape(-1)
+        corners_list = [[float(x), float(y)] for x, y in pts]
+        ids_list = [int(i) for i in ids]
+        h_img, w_img = gray.shape[:2]
+        min_x, min_y = float(np.min(pts[:, 0]) / w_img), float(np.min(pts[:, 1]) / h_img)
+        max_x, max_y = float(np.max(pts[:, 0]) / w_img), float(np.max(pts[:, 1]) / h_img)
+        coverage_bbox = [round(min_x, 3), round(min_y, 3), round(max_x, 3), round(max_y, 3)]
+
+        if draw_overlay:
+            for (x, y), cid in zip(pts, ids):
+                pt_i = (int(round(x)), int(round(y)))
+                cv2.circle(vis, pt_i, 5, (34, 197, 94), -1, cv2.LINE_AA)
+                cv2.putText(
+                    vis,
+                    str(int(cid)),
+                    (pt_i[0] + 5, pt_i[1] - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.4,
+                    (34, 197, 94),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+    if draw_overlay:
+        h_v, w_v = vis.shape[:2]
+        scale = max(0.75, w_v / 1150.0)
+        thick = max(2, int(round(scale * 2)))
+        label = f"ChArUco: {corner_count}/{total_possible} corners | {marker_count} markers"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        cv2.rectangle(vis, (12, h_v - th - 26), (28 + tw, h_v - 8), (11, 15, 23), -1)
+        cv2.putText(
+            vis,
+            label,
+            (20, h_v - 16),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            (34, 197, 94) if corner_count >= 6 else (56, 189, 248),
+            thick,
+            cv2.LINE_AA,
+        )
+
+    preview_img = vis
+    if vis.shape[1] > 960:
+        h_v, w_v = vis.shape[:2]
+        preview_img = cv2.resize(vis, (960, int(round(h_v * 960.0 / w_v))), interpolation=cv2.INTER_AREA)
+
+    return {
+        "detected": corner_count >= 6,
+        "cornerCount": corner_count,
+        "totalCorners": total_possible,
+        "markerCount": marker_count,
+        "corners2d": corners_list,
+        "cornerIds": ids_list,
+        "imageWidth": int(gray.shape[1]),
+        "imageHeight": int(gray.shape[0]),
+        "coverageBbox": coverage_bbox,
+        "previewJpegB64": encode_jpeg_b64(preview_img),
+    }
+
+
+def calibrate_intrinsics(
+    samples: list[dict[str, Any]],
+    spec: BoardSpec,
+    image_width: int,
+    image_height: int,
+) -> dict[str, Any]:
+    if len(samples) < 3:
+        raise ValueError("Need at least 3 valid ChArUco samples (15-30 recommended for production)")
+
+    board, _ = build_charuco(spec)
+    all_chessboard_corners = board.getChessboardCorners()
+
+    obj_points: list[np.ndarray] = []
+    img_points: list[np.ndarray] = []
+    sample_indices: list[int] = []
+
+    for idx, sample in enumerate(samples):
+        corners2d = sample.get("corners2d") or []
+        corner_ids = sample.get("cornerIds") or []
+        if len(corners2d) < 6 or len(corners2d) != len(corner_ids):
+            continue
+        obj = np.array([all_chessboard_corners[int(cid)] for cid in corner_ids], dtype=np.float32)
+        img = np.array(corners2d, dtype=np.float32).reshape(-1, 1, 2)
+        obj_points.append(obj)
+        img_points.append(img)
+        sample_indices.append(idx)
+
+    if len(obj_points) < 3:
+        raise ValueError("Fewer than 3 samples had >= 6 ChArUco corners")
+
+    rms, camera_matrix, dist_coeffs, rvecs, tvecs = cv2.calibrateCamera(
+        obj_points,
+        img_points,
+        (image_width, image_height),
+        None,
+        None,
+        flags=cv2.CALIB_FIX_K3,
+    )
+
+    per_sample_errors: list[dict[str, Any]] = []
+    for i, orig_idx in enumerate(sample_indices):
+        projected, _ = cv2.projectPoints(obj_points[i], rvecs[i], tvecs[i], camera_matrix, dist_coeffs)
+        err = float(cv2.norm(img_points[i], projected, cv2.NORM_L2) / np.sqrt(len(obj_points[i])))
+        per_sample_errors.append({
+            "sampleIndex": orig_idx,
+            "cornerCount": int(len(obj_points[i])),
+            "rmsErrorPx": round(err, 4),
+        })
+
+    return {
+        "rmsErrorPx": round(float(rms), 4),
+        "sampleCount": len(obj_points),
+        "imageWidth": int(image_width),
+        "imageHeight": int(image_height),
+        "cameraMatrix": [[float(v) for v in row] for row in camera_matrix],
+        "distCoeffs": [float(v) for v in dist_coeffs.reshape(-1)],
+        "perSampleErrors": per_sample_errors,
+    }
+
+
+def _solve_pnp_room_pose(
+    bgr: np.ndarray,
+    obj_pts: np.ndarray,
+    img_pts: np.ndarray,
+    camera_matrix: list[list[float]],
+    dist_coeffs: list[float],
+    room_dimensions: list[float],
+) -> dict[str, Any]:
+    K = np.array(camera_matrix, dtype=np.float64)
+    dist = np.array(dist_coeffs, dtype=np.float64)
+
+    candidates: list[tuple[np.ndarray, np.ndarray]] = []
+    try:
+        retval, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+            obj_pts, img_pts, K, dist, flags=cv2.SOLVEPNP_IPPE
+        )
+        if retval:
+            for rv, tv in zip(rvecs, tvecs):
+                # Refine each IPPE candidate with iterative Levenberg-Marquardt
+                ok_ref, rv_ref, tv_ref = cv2.solvePnP(
+                    obj_pts,
+                    img_pts,
+                    K,
+                    dist,
+                    rvec=rv.copy(),
+                    tvec=tv.copy(),
+                    useExtrinsicGuess=True,
+                    flags=cv2.SOLVEPNP_ITERATIVE,
+                )
+                candidates.append((rv_ref, tv_ref) if ok_ref else (rv, tv))
+    except cv2.error:
+        pass
+
+    ok, rvec_iter, tvec_iter = cv2.solvePnP(
+        obj_pts, img_pts, K, dist, flags=cv2.SOLVEPNP_ITERATIVE
+    )
+    if ok:
+        candidates.append((rvec_iter, tvec_iter))
+
+    if not candidates:
+        raise RuntimeError("solvePnP failed to find a valid camera pose")
+
+    scored: list[tuple[float, np.ndarray, np.ndarray, float, np.ndarray]] = []
+    L, W, H = room_dimensions
+
+    for rv, tv in candidates:
+        R, _ = cv2.Rodrigues(rv)
+        cam_pts = (R @ obj_pts.T + tv.reshape(3, 1)).T
+        if np.any(cam_pts[:, 2] <= 0.05):
+            continue
+
+        cam_pos = (-R.T @ tv.reshape(3, 1)).reshape(3)
+        projected, _ = cv2.projectPoints(obj_pts, rv, tv, K, dist)
+        reproj = float(cv2.norm(img_pts, projected, cv2.NORM_L2) / np.sqrt(len(obj_pts)))
+
+        outside_penalty = 0.0
+        if cam_pos[2] < -0.2 or cam_pos[2] > H + 1.0:
+            outside_penalty += 50.0
+        if cam_pos[0] < -1.0 or cam_pos[0] > L + 1.0:
+            outside_penalty += 25.0
+        if cam_pos[1] < -1.0 or cam_pos[1] > W + 1.0:
+            outside_penalty += 25.0
+
+        scored.append((reproj + outside_penalty, R, tv.reshape(3), reproj, cam_pos))
+
+    if not scored:
+        raise RuntimeError("No solvePnP candidate satisfied positive depth in front of camera")
+
+    scored.sort(key=lambda item: item[0])
+    _, R, t_vec, reproj_err, cam_pos = scored[0]
+
+    cam_forward_room = (R.T @ np.array([0.0, 0.0, 1.0])).reshape(3)
+    cam_up_room = (R.T @ np.array([0.0, -1.0, 0.0])).reshape(3)
+
+    vis = bgr.copy()
+    rvec_best, _ = cv2.Rodrigues(R)
+
+    room_corners = np.array([
+        [0, 0, 0], [L, 0, 0], [L, W, 0], [0, W, 0],
+        [0, 0, H], [L, 0, H], [L, W, H], [0, W, H],
+    ], dtype=np.float64)
+    edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    ts = np.linspace(0.0, 1.0, 24)
+    for a, b in edges:
+        pa = room_corners[a]
+        pb = room_corners[b]
+        seg_3d = np.array([(1.0 - t) * pa + t * pb for t in ts], dtype=np.float64)
+        cam_seg = (R @ seg_3d.T + t_vec.reshape(3, 1)).T
+        z_c = cam_seg[:, 2]
+        # Only project points inside the valid forward FOV cone so radial distortion never folds back
+        r_norm = np.hypot(cam_seg[:, 0], cam_seg[:, 1]) / np.maximum(z_c, 1e-6)
+        valid_mask = (z_c > 0.35) & (r_norm < 1.25)
+        if np.count_nonzero(valid_mask) < 2:
+            continue
+        valid_3d = seg_3d[valid_mask]
+        proj_seg, _ = cv2.projectPoints(valid_3d, rvec_best, t_vec.reshape(3, 1), K, dist)
+        pts_2d = proj_seg.reshape(-1, 2)
+        h_v, w_v = vis.shape[:2]
+        in_bounds = (
+            (pts_2d[:, 0] > -w_v * 0.5)
+            & (pts_2d[:, 0] < w_v * 1.5)
+            & (pts_2d[:, 1] > -h_v * 0.5)
+            & (pts_2d[:, 1] < h_v * 1.5)
+        )
+        pts_2d = pts_2d[in_bounds]
+        if len(pts_2d) >= 2:
+            poly = np.round(pts_2d).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(vis, [poly], False, (56, 189, 248), 3, cv2.LINE_AA)
+
+    projected_pts, _ = cv2.projectPoints(obj_pts, rvec_best, t_vec.reshape(3, 1), K, dist)
+    for pt in projected_pts.reshape(-1, 2):
+        cv2.circle(vis, (int(round(pt[0])), int(round(pt[1]))), 6, (34, 197, 94), -1)
+
+    h_v, w_v = vis.shape[:2]
+    scale = max(0.7, w_v / 1200.0)
+    cv2.putText(
+        vis,
+        f"PnP err: {reproj_err:.2f}px | Cam: ({cam_pos[0]:.2f}, {cam_pos[1]:.2f}, {cam_pos[2]:.2f})m",
+        (18, h_v - 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        scale,
+        (34, 197, 94),
+        2,
+        cv2.LINE_AA,
+    )
+
+    preview_img = vis
+    raw_img = bgr
+    if w_v > 960:
+        new_h = int(round(h_v * 960.0 / w_v))
+        preview_img = cv2.resize(vis, (960, new_h), interpolation=cv2.INTER_AREA)
+        raw_img = cv2.resize(bgr, (960, new_h), interpolation=cv2.INTER_AREA)
+
+    return {
+        "roomToCameraR": [[float(v) for v in row] for row in R],
+        "roomToCameraT": [float(v) for v in t_vec],
+        "cameraPositionRoom": [round(float(v), 4) for v in cam_pos],
+        "cameraForwardRoom": [round(float(v), 5) for v in cam_forward_room],
+        "cameraUpRoom": [round(float(v), 5) for v in cam_up_room],
+        "reprojectionErrorPx": round(reproj_err, 4),
+        "cornerCount": int(len(obj_pts)),
+        "previewJpegB64": encode_jpeg_b64(preview_img),
+        "rawSnapshotJpegB64": encode_jpeg_b64(raw_img),
+    }
+
+
+def solve_extrinsics_from_points(
+    bgr: np.ndarray,
+    image_points_2d: list[list[float]],
+    object_points_3d: list[list[float]],
+    camera_matrix: list[list[float]],
+    dist_coeffs: list[float],
+    room_dimensions: list[float],
+) -> dict[str, Any]:
+    if len(image_points_2d) < 4 or len(image_points_2d) != len(object_points_3d):
+        raise ValueError("Need at least 4 matching 2D image points and 3D room points")
+    obj_pts = np.array(object_points_3d, dtype=np.float64)
+    img_pts = np.array(image_points_2d, dtype=np.float64).reshape(-1, 1, 2)
+    return _solve_pnp_room_pose(bgr, obj_pts, img_pts, camera_matrix, dist_coeffs, room_dimensions)
+
+
+def solve_extrinsics_from_board(
+    bgr: np.ndarray,
+    spec: BoardSpec,
+    camera_matrix: list[list[float]],
+    dist_coeffs: list[float],
+    board_top_left_room: list[float],
+    right_dir_room: list[float],
+    up_dir_room: list[float],
+    room_dimensions: list[float],
+) -> dict[str, Any]:
+    det = detect_charuco_corners(bgr, spec, draw_overlay=False)
+    if det["cornerCount"] < 6:
+        raise ValueError(f"Only {det['cornerCount']} ChArUco corners detected; need at least 6")
+
+    board, _ = build_charuco(spec)
+    chess_corners = board.getChessboardCorners()
+
+    top_left = np.array(board_top_left_room, dtype=np.float64)
+    right_dir = np.array(right_dir_room, dtype=np.float64)
+    up_dir = np.array(up_dir_room, dtype=np.float64)
+
+    obj_pts_room: list[np.ndarray] = []
+    for cid in det["cornerIds"]:
+        bx, by, _ = chess_corners[int(cid)]
+        p_room = top_left + float(bx) * right_dir - float(by) * up_dir
+        obj_pts_room.append(p_room)
+
+    obj_pts = np.array(obj_pts_room, dtype=np.float64)
+    img_pts = np.array(det["corners2d"], dtype=np.float64).reshape(-1, 1, 2)
+    return _solve_pnp_room_pose(bgr, obj_pts, img_pts, camera_matrix, dist_coeffs, room_dimensions)

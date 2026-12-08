@@ -1,0 +1,47 @@
+services:
+  vision:
+    build:
+      context: ./services/vision
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - vision_models:/app/models
+      - ./data:/app/data
+    environment:
+      - VISION_PORT=8001
+      - DATA_DIR=/app/data
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./data:/app/data
+      - ./configs:/app/configs:ro
+    environment:
+      - PORT=3001
+      - HOST=0.0.0.0
+      - VISION_SERVICE_URL=http://vision:8001
+      - DATA_DIR=/app/data
+      - HA_DRY_RUN=${HA_DRY_RUN:-true}
+      - HA_BASE_URL=${HA_BASE_URL:-}
+      - HA_TOKEN=${HA_TOKEN:-}
+    depends_on:
+      - vision
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  vision_models:

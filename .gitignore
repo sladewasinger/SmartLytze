@@ -1,0 +1,17 @@
+# Dependencies & virtualenvs
+node_modules/
+services/vision/.venv/
+__pycache__/
+*.pyc
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Local runtime state, secrets, SQLite DB & downloaded models
+data/
+.env
+
+# Logs & caches
+.pytest_cache/
+*.log

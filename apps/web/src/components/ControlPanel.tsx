@@ -1,0 +1,318 @@
+import { useEffect, useState } from 'react';
+import { AlertTriangle, Hand, Mic, Pause, Play, ShieldAlert } from 'lucide-react';
+import type { LightActionMode, RoomConfig, TelemetryFrame } from '@smartlytze/contracts';
+
+interface HaEvent {
+  id: number;
+  roomId: string;
+  entityId: string;
+  action: string;
+  dryRun: boolean;
+  status: string;
+  detail: string;
+  createdAt: string;
+}
+
+interface AudioStatus {
+  enabled: boolean;
+  connected: boolean;
+  rmsDb: number;
+  noiseFloorDb: number;
+  pendingClaps: number;
+  requiredClaps?: number;
+  activeClapCount?: number | null;
+  triggerCount: number;
+  inferenceActive: boolean;
+  activeRemainingSec: number;
+}
+
+interface Props {
+  room: RoomConfig;
+  selectedCameraId: string | null;
+  liveTelemetry: TelemetryFrame | null;
+  inferenceEnabled: boolean;
+  onToggleInference: (enabled: boolean) => void;
+  clapGated: boolean;
+  onToggleClapGated: (gated: boolean) => void;
+  onUpdateRoom: (patch: Partial<RoomConfig>) => void;
+}
+
+function formatActionLabel(action: string): string {
+  if (action.endsWith('.turn_off')) return 'Turned Off';
+  if (action.endsWith('.turn_on')) return 'Turned On';
+  return 'Toggled';
+}
+
+export function ControlPanel({
+  room,
+  selectedCameraId,
+  liveTelemetry,
+  inferenceEnabled,
+  onToggleInference,
+  clapGated,
+  onToggleClapGated,
+  onUpdateRoom,
+}: Props) {
+  const [haEvents, setHaEvents] = useState<HaEvent[]>([]);
+  const [audioStatus, setAudioStatus] = useState<AudioStatus | null>(null);
+
+  const activeCam = room.cameras.find((c) => c.id === selectedCameraId) ?? room.cameras[0];
+
+  useEffect(() => {
+    const loadEvents = async () => {
+      try {
+        const res = await fetch('/api/ha/events');
+        if (res.ok) {
+          const data = await res.json();
+          setHaEvents(data.events ?? []);
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+    void loadEvents();
+    const id = window.setInterval(() => void loadEvents(), 2500);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!activeCam) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/status`);
+        if (res.ok && !cancelled) {
+          setAudioStatus(await res.json());
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeCam?.id]);
+
+  const handleSimulateClap = async () => {
+    if (!activeCam) return;
+    const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/test-clap`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ clapCount: room.clapCount }),
+    });
+    if (res.ok) {
+      setAudioStatus(await res.json());
+    }
+  };
+
+  const targetLight = liveTelemetry?.selectedEntityId
+    ? room.lights.find((l) => l.entityId === liveTelemetry.selectedEntityId)
+    : null;
+
+  return (
+    <>
+      <div className="card">
+        <div className="card-title">
+          <span>How Tracking Activates</span>
+          <button
+            className={`btn ${inferenceEnabled ? '' : 'primary'}`}
+            onClick={() => onToggleInference(!inferenceEnabled)}
+          >
+            {inferenceEnabled ? <Pause size={14} /> : <Play size={14} />}
+            {inferenceEnabled ? 'Pause' : 'Resume'}
+          </button>
+        </div>
+
+        <div className="segmented">
+          <button
+            type="button"
+            className={`seg-btn ${clapGated ? 'active' : ''}`}
+            onClick={() => onToggleClapGated(true)}
+          >
+            Clap-Activated
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${!clapGated ? 'active' : ''}`}
+            onClick={() => onToggleClapGated(false)}
+          >
+            Test Aim (Always On)
+          </button>
+        </div>
+
+        <div className="muted">
+          {clapGated
+            ? `Stays idle until you clap ${room.clapCount} times, then listens for ${room.listenWindowSec}s and stops after one light responds.`
+            : 'Tracks your pointing continuously without clapping—great for checking aim while setting up.'}
+        </div>
+
+        {!clapGated && !room.dryRun && (
+          <div className="banner-warn">
+            <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+            <div style={{ flex: 1 }}>
+              <strong>Live Mode + Always-On Tracking:</strong> Pointing at a light will control it
+              immediately without clapping.
+            </div>
+            <button
+              className="btn"
+              style={{ flexShrink: 0 }}
+              onClick={() => onUpdateRoom({ dryRun: true })}
+            >
+              Safe Test Mode
+            </button>
+          </div>
+        )}
+
+        {activeCam && (
+          <div
+            className={`pill ${audioStatus?.inferenceActive ? 'ok' : ''}`}
+            style={{ borderRadius: 8, padding: '8px 10px', justifyContent: 'space-between', width: '100%' }}
+          >
+            <span className="row" style={{ gap: 6 }}>
+              <Mic size={14} />
+              <span>
+                {audioStatus?.inferenceActive
+                  ? `Listening (${audioStatus.activeRemainingSec}s left${audioStatus.activeClapCount ? ` • ${audioStatus.activeClapCount} claps` : ''})`
+                  : audioStatus?.connected
+                    ? `Waiting for ${room.clapCount} claps (${audioStatus.pendingClaps}/${room.clapCount})`
+                    : `${activeCam.name} mic idle`}
+              </span>
+            </span>
+            <button
+              className="btn"
+              style={{ padding: '4px 9px', minHeight: 28, fontSize: 12 }}
+              onClick={() => void handleSimulateClap()}
+            >
+              Test Clap
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>Room Clap Rules</span>
+          <span className={`pill ${room.dryRun ? 'warn' : 'ok'}`}>
+            {room.dryRun ? 'Safe Test Mode' : 'Live Home Assistant'}
+          </span>
+        </div>
+
+        <div className="grid-3">
+          <label className="field">
+            Claps Needed
+            <select
+              value={room.clapCount}
+              onChange={(e) => onUpdateRoom({ clapCount: Number(e.target.value) })}
+            >
+              <option value={2}>2 claps</option>
+              <option value={3}>3 claps</option>
+              <option value={4}>4 claps</option>
+              <option value={5}>5 claps</option>
+            </select>
+          </label>
+          <label className="field">
+            Listen Window
+            <select
+              value={room.listenWindowSec}
+              onChange={(e) => onUpdateRoom({ listenWindowSec: Number(e.target.value) })}
+            >
+              <option value={3}>3 sec</option>
+              <option value={5}>5 sec</option>
+              <option value={7}>7 sec</option>
+              <option value={10}>10 sec</option>
+              <option value={15}>15 sec</option>
+            </select>
+          </label>
+          <label className="field">
+            Default Action
+            <select
+              value={room.clapAction}
+              onChange={(e) => onUpdateRoom({ clapAction: e.target.value as LightActionMode })}
+            >
+              <option value="toggle">Toggle On/Off</option>
+              <option value="turn_on">Turn On Only</option>
+              <option value="turn_off">Turn Off Only</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="muted">
+          You can override the clap count or action for any individual light in the <b>Room &amp; Lights</b> tab.
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>Current Aim Status</span>
+          <Hand size={15} />
+        </div>
+
+        {!inferenceEnabled ? (
+          <div className="muted">Tracking is paused.</div>
+        ) : targetLight ? (
+          <div className="pill ok" style={{ borderRadius: 8, padding: 10 }}>
+            Aiming at <b>{targetLight.name}</b> ({targetLight.entityId})
+          </div>
+        ) : liveTelemetry?.pointingRay ? (
+          <div className="muted">Pointing detected—aim at a light fixture inside the room box.</div>
+        ) : (
+          <div className="muted">
+            {clapGated && !audioStatus?.inferenceActive
+              ? `Idle—clap ${room.clapCount} times and point at a light.`
+              : 'Raise and extend either arm to point at a light.'}
+          </div>
+        )}
+
+        {liveTelemetry && liveTelemetry.candidateScores.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {liveTelemetry.candidateScores.slice(0, 4).map((c) => {
+              const l = room.lights.find((x) => x.id === c.lightId);
+              return (
+                <div
+                  key={c.lightId}
+                  className={`pill ${c.withinCone ? 'ok' : ''}`}
+                  style={{ justifyContent: 'space-between', width: '100%' }}
+                >
+                  <span>{l?.name ?? c.entityId}</span>
+                  <span className="mono">
+                    {c.angleDeg}° away {c.withinCone ? '• IN CONE' : ''}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>Recent Light Activity</span>
+          {room.dryRun && (
+            <span className="row muted" style={{ fontSize: 12 }}>
+              <ShieldAlert size={13} /> Safe Test Mode
+            </span>
+          )}
+        </div>
+        {haEvents.length === 0 && (
+          <div className="muted">No light actions triggered yet.</div>
+        )}
+        {haEvents.slice(0, 6).map((ev) => (
+          <div key={ev.id} className="list-item" style={{ cursor: 'default' }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13 }}>
+                {formatActionLabel(ev.action)} • <span className="mono">{ev.entityId}</span>
+              </div>
+              <div className="muted">{ev.detail}</div>
+            </div>
+            <span className={`pill ${ev.dryRun ? 'warn' : 'ok'}`}>
+              {ev.dryRun ? 'TEST' : ev.status.toUpperCase()}
+            </span>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
