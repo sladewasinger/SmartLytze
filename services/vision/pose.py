@@ -390,6 +390,7 @@ def _is_plausible_human_pose(
     if len(vis_core) < 4:
         return False
 
+    sh_x = sum(p[0] for p in vis_shoulders) / len(vis_shoulders)
     sh_y = sum(p[1] for p in vis_shoulders) / len(vis_shoulders)
 
     # Upright check: if nose is visible, it must be above (or near) shoulder height
@@ -400,9 +401,12 @@ def _is_plausible_human_pose(
     vis_hips = [p for p in (l_hip, r_hip) if p[2] >= 0.40]
     torso_h: float | None = None
     if vis_hips:
+        hip_x = sum(p[0] for p in vis_hips) / len(vis_hips)
         hip_y = sum(p[1] for p in vis_hips) / len(vis_hips)
         torso_h = hip_y - sh_y
         if torso_h < img_h * 0.03 or torso_h > img_h * 0.85:
+            return False
+        if abs(hip_x - sh_x) > torso_h * 2.5:
             return False
 
     # Scale plausibility: accept either a plausible frontal shoulder span OR a plausible
