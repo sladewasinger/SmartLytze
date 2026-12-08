@@ -276,3 +276,60 @@ def test_zero_elbow_threshold_and_short_forearm_cross_body_with_diagnostics():
     right_diag = next(d for d in diag if d["arm"] == "right")
     assert right_diag["accepted"] is True
     assert right_diag["forearmLengthM"] >= 0.05
+
+
+def test_side_profile_perpendicular_pose_is_plausible():
+    from pose import _is_plausible_human_pose
+
+    # 1920x1080 frame, person turned 90 deg perpendicular to camera:
+    # shoulders overlap in 2D (span ~10px << 4% of 1920) and far shoulder/hip are occluded.
+    lms = [[0.0, 0.0, 0.05] for _ in range(33)]
+    lms[0] = [940.0, 260.0, 0.85]   # nose
+    lms[11] = [955.0, 350.0, 0.92]  # near (left) shoulder
+    lms[12] = [964.0, 354.0, 0.18]  # far (right) shoulder occluded
+    lms[13] = [950.0, 480.0, 0.88]  # near elbow
+    lms[15] = [880.0, 465.0, 0.84]  # near wrist pointing forward in profile
+    lms[23] = [958.0, 560.0, 0.86]  # near hip (torso_h = 210px)
+    lms[24] = [966.0, 562.0, 0.22]  # far hip occluded
+    lms[25] = [955.0, 740.0, 0.82]  # near knee
+    lms[27] = [955.0, 910.0, 0.78]  # near ankle
+
+    assert _is_plausible_human_pose(lms, 1920, 1080) is True
+
+    # Seated side profile (hips cropped/occluded, only head + near arm visible)
+    seated = [[0.0, 0.0, 0.05] for _ in range(33)]
+    seated[0] = [940.0, 260.0, 0.88]
+    seated[11] = [955.0, 350.0, 0.91]
+    seated[12] = [960.0, 352.0, 0.20]
+    seated[13] = [952.0, 470.0, 0.85]
+    seated[15] = [870.0, 455.0, 0.80]
+    assert _is_plausible_human_pose(seated, 1920, 1080) is True
+
+
+def test_furniture_and_upside_down_false_positives_are_rejected():
+    from pose import _is_plausible_human_pose
+
+    # Flat horizontal ironing-board-like hallucination (shoulders & hips at same Y)
+    flat = [[0.0, 0.0, 0.05] for _ in range(33)]
+    flat[11] = [700.0, 620.0, 0.72]
+    flat[12] = [860.0, 622.0, 0.70]
+    flat[23] = [720.0, 630.0, 0.65]
+    flat[24] = [850.0, 628.0, 0.62]
+    assert _is_plausible_human_pose(flat, 1920, 1080) is False
+
+    # Upside-down hallucination (hips above shoulders)
+    inverted = [[0.0, 0.0, 0.05] for _ in range(33)]
+    inverted[11] = [900.0, 600.0, 0.85]
+    inverted[12] = [1020.0, 600.0, 0.85]
+    inverted[23] = [910.0, 420.0, 0.80]
+    inverted[24] = [1010.0, 420.0, 0.80]
+    assert _is_plausible_human_pose(inverted, 1920, 1080) is False
+
+    # Tiny background speck
+    tiny = [[0.0, 0.0, 0.05] for _ in range(33)]
+    tiny[0] = [500.0, 400.0, 0.80]
+    tiny[11] = [495.0, 410.0, 0.80]
+    tiny[12] = [505.0, 410.0, 0.80]
+    tiny[23] = [496.0, 430.0, 0.80]
+    tiny[24] = [504.0, 430.0, 0.80]
+    assert _is_plausible_human_pose(tiny, 1920, 1080) is False

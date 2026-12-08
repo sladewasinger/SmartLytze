@@ -90,9 +90,9 @@ class PoseEstimator:
             base_options=base_opts,
             running_mode=mode,
             num_poses=1,
-            min_pose_detection_confidence=0.55,
-            min_pose_presence_confidence=0.55,
-            min_tracking_confidence=0.50,
+            min_pose_detection_confidence=0.50,
+            min_pose_presence_confidence=0.45,
+            min_tracking_confidence=0.40,
         )
         return mp.tasks.vision.PoseLandmarker.create_from_options(opts)
 
@@ -367,7 +367,11 @@ def _is_plausible_human_pose(
     img_w: int,
     img_h: int,
 ) -> bool:
-    """Reject obvious furniture/background false positives (upside-down, tiny, or low-confidence torsos)."""
+    """
+    Reject obvious furniture/background false positives (upside-down, tiny, or low-confidence torsos)
+    while accepting side-profile / perpendicular stances where one shoulder is occluded and 2D
+    shoulder width collapses.
+    """
     if len(img_lms) < 25:
         return False
 
@@ -375,26 +379,48 @@ def _is_plausible_human_pose(
     l_sh, r_sh = img_lms[11], img_lms[12]
     l_hip, r_hip = img_lms[23], img_lms[24]
 
-    # Require confident shoulders
-    if l_sh[2] < 0.50 or r_sh[2] < 0.50:
+    # Require at least one confident shoulder (in 90-deg side profile the far shoulder is occluded)
+    vis_shoulders = [p for p in (l_sh, r_sh) if p[2] >= 0.45]
+    if not vis_shoulders or max(l_sh[2], r_sh[2]) < 0.50:
         return False
 
-    # Plausible shoulder width in image space
-    sh_span = math.hypot(l_sh[0] - r_sh[0], l_sh[1] - r_sh[1])
-    if sh_span < img_w * 0.04 or sh_span > img_w * 0.85:
+    # Require enough confident core body landmarks to suppress 2-3 point background noise
+    core_indices = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
+    vis_core = [img_lms[i] for i in core_indices if i < len(img_lms) and img_lms[i][2] >= 0.40]
+    if len(vis_core) < 4:
         return False
 
-    mid_sh_y = (l_sh[1] + r_sh[1]) * 0.5
+    sh_y = sum(p[1] for p in vis_shoulders) / len(vis_shoulders)
 
-    # Upright check: if nose is visible, it must be above shoulders (smaller pixel Y)
-    if nose[2] >= 0.45 and nose[1] > mid_sh_y + img_h * 0.05:
+    # Upright check: if nose is visible, it must be above (or near) shoulder height
+    if nose[2] >= 0.45 and nose[1] > sh_y + img_h * 0.06:
         return False
 
-    # Upright check: if hips are visible, shoulders must be above hips
-    if l_hip[2] >= 0.45 and r_hip[2] >= 0.45:
-        mid_hip_y = (l_hip[1] + r_hip[1]) * 0.5
-        if mid_sh_y >= mid_hip_y - img_h * 0.03:
+    # Upright check using whichever hip(s) are visible (in side profile one hip may be occluded)
+    vis_hips = [p for p in (l_hip, r_hip) if p[2] >= 0.40]
+    torso_h: float | None = None
+    if vis_hips:
+        hip_y = sum(p[1] for p in vis_hips) / len(vis_hips)
+        torso_h = hip_y - sh_y
+        if torso_h < img_h * 0.03 or torso_h > img_h * 0.85:
             return False
+
+    # Scale plausibility: accept either a plausible frontal shoulder span OR a plausible
+    # vertical torso/body span for side-profile poses where left & right shoulders overlap in 2D.
+    sh_span = math.hypot(l_sh[0] - r_sh[0], l_sh[1] - r_sh[1])
+    if len(vis_shoulders) == 2 and sh_span > img_w * 0.85:
+        return False
+
+    ys = [p[1] for p in vis_core]
+    body_h = max(ys) - min(ys)
+
+    front_scale_ok = len(vis_shoulders) == 2 and (img_w * 0.04 <= sh_span <= img_w * 0.85)
+    profile_scale_ok = (
+        (torso_h is not None and img_h * 0.06 <= torso_h <= img_h * 0.85)
+        or (torso_h is None and body_h >= img_h * 0.14)
+    )
+    if not (front_scale_ok or profile_scale_ok):
+        return False
 
     return True
 
@@ -427,14 +453,20 @@ def evaluate_pointing_arms(
         avg_vis = 1.0
         min_arm_vis = 1.0
         vis_ok = True
+        vis_reason = ""
         if image_landmarks is not None and max(sh_idx, el_idx, wr_idx) < len(image_landmarks):
             vis_sh = float(image_landmarks[sh_idx][2])
             vis_el = float(image_landmarks[el_idx][2])
             vis_wr = float(image_landmarks[wr_idx][2])
             min_arm_vis = min(vis_el, vis_wr)
             avg_vis = (vis_sh + vis_el + vis_wr) / 3.0
-            if min_arm_vis < min_visibility or (min_elbow_angle_deg > 0 and vis_sh < min(0.30, min_visibility)):
+            sh_thresh = min(0.30, min_visibility)
+            if min_arm_vis < min_visibility:
                 vis_ok = False
+                vis_reason = f"vis {min_arm_vis:.2f} < {min_visibility:.2f}"
+            elif min_elbow_angle_deg > 0 and vis_sh < sh_thresh:
+                vis_ok = False
+                vis_reason = f"sh vis {vis_sh:.2f} < {sh_thresh:.2f}"
 
         sh = np.array(room_landmarks[sh_idx], dtype=np.float64)
         el = np.array(room_landmarks[el_idx], dtype=np.float64)
@@ -461,7 +493,7 @@ def evaluate_pointing_arms(
 
         reason = "ok"
         if not vis_ok:
-            reason = f"vis {min_arm_vis:.2f} < {min_visibility:.2f}"
+            reason = vis_reason or f"vis {min_arm_vis:.2f} < {min_visibility:.2f}"
         elif len_forearm < min_forearm_length_m:
             reason = f"len {len_forearm:.2f}m < {min_forearm_length_m:.2f}m"
         elif min_elbow_angle_deg > 0 and len_upper < 0.05:
@@ -795,6 +827,12 @@ def floor_anchor_localize(
         except cv2.error:
             pass
 
+    if len(anchors_room) == 1:
+        offset = anchors_room[0] - anchors_rel_room[0]
+        offset[2] = -float(anchors_rel_room[0][2])
+        room_pts = (rel_room + offset).tolist()
+        return [[round(v, 4) for v in row] for row in room_pts], "floor_anchor"
+
     room_pts = (rel_room + np.array([L * 0.5, W * 0.5, 1.0])).tolist()
     return [[round(v, 4) for v in row] for row in room_pts], "center_fallback"
 
@@ -826,7 +864,7 @@ def draw_pose_overlay(
             if a < len(image_landmarks) and b < len(image_landmarks):
                 xa, ya, va = image_landmarks[a]
                 xb, yb, vb = image_landmarks[b]
-                if va > 0.35 and vb > 0.35:
+                if va > 0.25 and vb > 0.25:
                     is_active = (a, b) in active_edges
                     cv2.line(
                         vis,
@@ -837,7 +875,7 @@ def draw_pose_overlay(
                         cv2.LINE_AA,
                     )
         for idx, (x, y, v) in enumerate(image_landmarks):
-            if v > 0.35:
+            if v > 0.25:
                 color = (34, 197, 94) if idx in active_joints else (248, 250, 252)
                 cv2.circle(vis, (int(round(x)), int(round(y))), 6 if idx in active_joints else 4, color, -1)
 
