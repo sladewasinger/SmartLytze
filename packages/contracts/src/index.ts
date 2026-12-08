@@ -1,7 +1,17 @@
 import { z } from 'zod';
 
+export const SafeIdSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9_-]{1,64}$/, 'ID must be 1–64 alphanumeric, dash, or underscore characters');
+
 export const Vec3Schema = z.tuple([z.number(), z.number(), z.number()]);
 export type Vec3 = z.infer<typeof Vec3Schema>;
+
+export const PositiveVec3Schema = z.tuple([
+  z.number().positive(),
+  z.number().positive(),
+  z.number().positive(),
+]);
 
 export const LightShapeSchema = z.enum(['sphere', 'box']);
 export type LightShape = z.infer<typeof LightShapeSchema>;
@@ -10,13 +20,13 @@ export const LightActionModeSchema = z.enum(['toggle', 'turn_on', 'turn_off']);
 export type LightActionMode = z.infer<typeof LightActionModeSchema>;
 
 export const LightFixtureSchema = z.object({
-  id: z.string().min(1),
+  id: SafeIdSchema,
   name: z.string().min(1).default('Light'),
   entityId: z.string().min(1),
   shape: LightShapeSchema.default('sphere'),
   center: Vec3Schema,
   radius: z.number().positive().optional(),
-  size: Vec3Schema.optional(),
+  size: PositiveVec3Schema.optional(),
   enabled: z.boolean().default(true),
   actionOverride: LightActionModeSchema.nullable().default(null),
   clapCountOverride: z.number().int().min(2).max(5).nullable().default(null),
@@ -27,12 +37,12 @@ export const CameraSourceTypeSchema = z.enum(['rtsp', 'simulated', 'webcam']);
 export type CameraSourceType = z.infer<typeof CameraSourceTypeSchema>;
 
 export const CameraConfigSchema = z.object({
-  id: z.string().min(1),
+  id: SafeIdSchema,
   name: z.string().min(1),
   sourceType: CameraSourceTypeSchema.default('rtsp'),
   streamSecretRef: z.string().min(1),
   hasSecret: z.boolean().default(false),
-  calibrationId: z.string().nullable().default(null),
+  calibrationId: SafeIdSchema.nullable().default(null),
   audioTriggerEnabled: z.boolean().default(true),
   enabled: z.boolean().default(true),
 });
@@ -40,7 +50,7 @@ export type CameraConfig = z.infer<typeof CameraConfigSchema>;
 
 export const RoomConfigSchema = z.object({
   schemaVersion: z.literal(1).default(1),
-  roomId: z.string().min(1),
+  roomId: SafeIdSchema,
   name: z.string().min(1),
   units: z.literal('m').default('m'),
   axes: z.literal('right-handed-z-up').default('right-handed-z-up'),
@@ -66,13 +76,18 @@ export const ArucoDictionarySchema = z.enum([
 ]);
 export type ArucoDictionary = z.infer<typeof ArucoDictionarySchema>;
 
-export const CharucoBoardSpecSchema = z.object({
-  squaresX: z.number().int().min(3).max(20).default(7),
-  squaresY: z.number().int().min(3).max(20).default(5),
-  squareLengthM: z.number().positive().max(1.0).default(0.12),
-  markerLengthM: z.number().positive().max(0.9).default(0.09),
-  dictionary: ArucoDictionarySchema.default('DICT_4X4_50'),
-});
+export const CharucoBoardSpecSchema = z
+  .object({
+    squaresX: z.number().int().min(3).max(20).default(7),
+    squaresY: z.number().int().min(3).max(20).default(5),
+    squareLengthM: z.number().positive().max(1.0).default(0.12),
+    markerLengthM: z.number().positive().max(0.9).default(0.09),
+    dictionary: ArucoDictionarySchema.default('DICT_4X4_50'),
+  })
+  .refine((b) => b.markerLengthM < b.squareLengthM, {
+    message: 'markerLengthM must be strictly smaller than squareLengthM',
+    path: ['markerLengthM'],
+  });
 export type CharucoBoardSpec = z.infer<typeof CharucoBoardSpecSchema>;
 
 export const WallIdSchema = z.enum([
@@ -95,9 +110,9 @@ export const BoardWallPlacementSchema = z.object({
 export type BoardWallPlacement = z.infer<typeof BoardWallPlacementSchema>;
 
 export const CalibrationProfileSchema = z.object({
-  calibrationId: z.string().min(1),
-  cameraId: z.string().min(1),
-  roomId: z.string().min(1),
+  calibrationId: SafeIdSchema,
+  cameraId: SafeIdSchema,
+  roomId: SafeIdSchema,
   version: z.number().int().min(1).default(1),
   imageWidth: z.number().int().positive(),
   imageHeight: z.number().int().positive(),
@@ -158,7 +173,13 @@ export const TelemetryFrameSchema = z.object({
   hipRelativeLandmarks: z.array(Vec3Schema).nullable(),
   roomSpaceLandmarks: z.array(Vec3Schema).nullable(),
   poseConfidence: z.number().nullable(),
-  localizationMethod: z.enum(['floor_anchor', 'pnp_fallback', 'simulated', 'none']),
+  localizationMethod: z.enum([
+    'floor_anchor',
+    'pnp_fallback',
+    'center_fallback',
+    'simulated',
+    'none',
+  ]),
   pointingRay: z
     .object({
       origin: Vec3Schema,
@@ -175,6 +196,7 @@ export const TelemetryFrameSchema = z.object({
     'no_target',
     'dry_run_toggled',
     'ha_toggled',
+    'ha_error',
   ]),
 });
 export type TelemetryFrame = z.infer<typeof TelemetryFrameSchema>;
@@ -256,25 +278,30 @@ export function computeWallBoardGeometry(
 
   const upDir: Vec3 = [0, 0, 1];
   const r6 = (n: number): number => Math.round(n * 1e6) / 1e6;
+  const roundedBottomLeft: Vec3 = [r6(bottomLeft[0]), r6(bottomLeft[1]), r6(bottomLeft[2])];
   const bottomRight: Vec3 = [
-    r6(bottomLeft[0] + rightDir[0] * widthM),
-    r6(bottomLeft[1] + rightDir[1] * widthM),
-    r6(bottomLeft[2]),
+    r6(roundedBottomLeft[0] + rightDir[0] * widthM),
+    r6(roundedBottomLeft[1] + rightDir[1] * widthM),
+    r6(roundedBottomLeft[2]),
   ];
-  const topLeft: Vec3 = [r6(bottomLeft[0]), r6(bottomLeft[1]), r6(bottomLeft[2] + heightM)];
+  const topLeft: Vec3 = [
+    r6(roundedBottomLeft[0]),
+    r6(roundedBottomLeft[1]),
+    r6(roundedBottomLeft[2] + heightM),
+  ];
   const topRight: Vec3 = [
     r6(bottomRight[0]),
     r6(bottomRight[1]),
     r6(bottomRight[2] + heightM),
   ];
   const center: Vec3 = [
-    r6((bottomLeft[0] + topRight[0]) / 2),
-    r6((bottomLeft[1] + topRight[1]) / 2),
-    r6((bottomLeft[2] + topRight[2]) / 2),
+    r6((roundedBottomLeft[0] + topRight[0]) / 2),
+    r6((roundedBottomLeft[1] + topRight[1]) / 2),
+    r6((roundedBottomLeft[2] + topRight[2]) / 2),
   ];
 
   return {
-    bottomLeft,
+    bottomLeft: roundedBottomLeft,
     bottomRight,
     topRight,
     topLeft,
@@ -285,6 +312,75 @@ export function computeWallBoardGeometry(
     widthM,
     heightM,
   };
+}
+
+/**
+ * Returns the four 3D corners of the given wall as viewed from inside the room:
+ * [Top-Left, Top-Right, Bottom-Right, Bottom-Left].
+ */
+export function getWallCornersRoom(roomDims: Vec3, wall: WallId): [Vec3, Vec3, Vec3, Vec3] {
+  const [L, W, H] = roomDims;
+  switch (wall) {
+    case 'north_ymax':
+      return [
+        [0, W, H],
+        [L, W, H],
+        [L, W, 0],
+        [0, W, 0],
+      ];
+    case 'south_y0':
+      return [
+        [L, 0, H],
+        [0, 0, H],
+        [0, 0, 0],
+        [L, 0, 0],
+      ];
+    case 'west_x0':
+      return [
+        [0, 0, H],
+        [0, W, H],
+        [0, W, 0],
+        [0, 0, 0],
+      ];
+    case 'east_xmax':
+      return [
+        [L, W, H],
+        [L, 0, H],
+        [L, 0, 0],
+        [L, W, 0],
+      ];
+  }
+}
+
+function isFiniteVec3(v: Vec3): boolean {
+  return Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
+}
+
+function rayIntersectsAabb(origin: Vec3, dir: Vec3, center: Vec3, size: Vec3): boolean {
+  let tMin = 0;
+  let tMax = Infinity;
+  for (let axis = 0; axis < 3; axis++) {
+    const half = Math.max(size[axis], 1e-4) * 0.5;
+    const minB = center[axis] - half;
+    const maxB = center[axis] + half;
+    const d = dir[axis];
+    const o = origin[axis];
+    if (Math.abs(d) < 1e-9) {
+      if (o < minB || o > maxB) return false;
+    } else {
+      let t1 = (minB - o) / d;
+      let t2 = (maxB - o) / d;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      tMin = Math.max(tMin, t1);
+      tMax = Math.min(tMax, t2);
+      if (tMin > tMax) return false;
+    }
+  }
+  return tMax >= 0;
 }
 
 function normalize(v: Vec3): Vec3 {
@@ -315,11 +411,17 @@ export function selectPointingTarget(
   acceptanceHalfAngleDeg = 12,
   ambiguityMarginDeg = 3.0,
 ): PointingSelectionResult {
+  if (!isFiniteVec3(origin) || !isFiniteVec3(directionRaw)) {
+    return { selectedLightId: null, selectedEntityId: null, status: 'no_target', candidates: [] };
+  }
   const dir = normalize(directionRaw);
+  if (dir[0] === 0 && dir[1] === 0 && dir[2] === 0) {
+    return { selectedLightId: null, selectedEntityId: null, status: 'no_target', candidates: [] };
+  }
   const candidates: PointingCandidateScore[] = [];
 
   for (const light of lights) {
-    if (!light.enabled) continue;
+    if (!light.enabled || !isFiniteVec3(light.center)) continue;
     const toLight: Vec3 = [
       light.center[0] - origin[0],
       light.center[1] - origin[1],
@@ -337,25 +439,38 @@ export function selectPointingTarget(
     if (cosAngle <= 0) continue; // Reject targets behind the wrist
 
     const angleDeg = (Math.acos(cosAngle) * 180) / Math.PI;
-    const effectiveRadius =
-      light.shape === 'sphere'
-        ? (light.radius ?? 0.2)
-        : Math.max(...(light.size ?? [0.4, 0.4, 0.2])) * 0.5;
+    let rayHit = false;
+    let angularRadiusDeg = 0;
 
-    // Closest approach of ray to fixture center
-    const proj = dot(toLight, dir);
-    const closest: Vec3 = [
-      origin[0] + dir[0] * proj,
-      origin[1] + dir[1] * proj,
-      origin[2] + dir[2] * proj,
-    ];
-    const perpDist = Math.hypot(
-      light.center[0] - closest[0],
-      light.center[1] - closest[1],
-      light.center[2] - closest[2],
-    );
-    const rayHit = perpDist <= effectiveRadius;
-    const angularRadiusDeg = (Math.atan2(effectiveRadius, dist) * 180) / Math.PI;
+    if (light.shape === 'sphere') {
+      const effectiveRadius = Math.max(light.radius ?? 0.2, 0.01);
+      const proj = dot(toLight, dir);
+      const closest: Vec3 = [
+        origin[0] + dir[0] * proj,
+        origin[1] + dir[1] * proj,
+        origin[2] + dir[2] * proj,
+      ];
+      const perpDist = Math.hypot(
+        light.center[0] - closest[0],
+        light.center[1] - closest[1],
+        light.center[2] - closest[2],
+      );
+      rayHit = perpDist <= effectiveRadius;
+      angularRadiusDeg = (Math.atan2(effectiveRadius, dist) * 180) / Math.PI;
+    } else {
+      const boxSize: Vec3 = light.size ?? [0.4, 0.4, 0.2];
+      rayHit = rayIntersectsAabb(origin, dir, light.center, boxSize);
+      // Approximate projected half-extent perpendicular to the viewing direction
+      const projHalfExtent =
+        0.5 *
+        Math.hypot(
+          boxSize[0] * (1 - Math.abs(toLightNorm[0])),
+          boxSize[1] * (1 - Math.abs(toLightNorm[1])),
+          boxSize[2] * (1 - Math.abs(toLightNorm[2])),
+        );
+      angularRadiusDeg = (Math.atan2(Math.max(projHalfExtent, 0.02), dist) * 180) / Math.PI;
+    }
+
     const withinCone = angleDeg <= acceptanceHalfAngleDeg + angularRadiusDeg || rayHit;
     const effectiveConeDeg = Math.max(acceptanceHalfAngleDeg + angularRadiusDeg, 1);
     const score = withinCone ? Math.max(0, 1 - angleDeg / effectiveConeDeg) : 0;
@@ -371,7 +486,11 @@ export function selectPointingTarget(
     });
   }
 
-  candidates.sort((a, b) => a.angleDeg - b.angleDeg);
+  // Prioritize direct ray intersections, then smallest angle to fixture center
+  candidates.sort((a, b) => {
+    if (a.rayHit !== b.rayHit) return a.rayHit ? -1 : 1;
+    return a.angleDeg - b.angleDeg;
+  });
   const eligible = candidates.filter((c) => c.withinCone);
 
   if (eligible.length === 0) {
@@ -388,17 +507,22 @@ export function selectPointingTarget(
     }
   }
 
-  if (
-    uniqueEligible.length >= 2 &&
-    Math.abs(uniqueEligible[1].angleDeg - uniqueEligible[0].angleDeg) < ambiguityMarginDeg &&
-    !uniqueEligible[0].rayHit
-  ) {
-    return { selectedLightId: null, selectedEntityId: null, status: 'ambiguous', candidates };
+  const first = uniqueEligible[0];
+  const second = uniqueEligible[1];
+  if (second) {
+    const bothDirectHits = first.rayHit && second.rayHit;
+    const neitherDirectHit = !first.rayHit && !second.rayHit;
+    if (
+      (bothDirectHits || neitherDirectHit) &&
+      Math.abs(second.angleDeg - first.angleDeg) < ambiguityMarginDeg
+    ) {
+      return { selectedLightId: null, selectedEntityId: null, status: 'ambiguous', candidates };
+    }
   }
 
   return {
-    selectedLightId: uniqueEligible[0].lightId,
-    selectedEntityId: uniqueEligible[0].entityId,
+    selectedLightId: first.lightId,
+    selectedEntityId: first.entityId,
     status: 'selected',
     candidates,
   };

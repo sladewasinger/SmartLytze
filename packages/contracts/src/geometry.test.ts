@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CharucoBoardSpecSchema,
+  RoomConfigSchema,
   computeWallBoardGeometry,
+  getWallCornersRoom,
   roomToThreeJs,
   selectPointingTarget,
   threeJsToRoom,
@@ -127,4 +130,61 @@ test('selectPointingTarget deduplicates closely spaced fixtures sharing the same
   const res = selectPointingTarget([1.0, 2.0, 1.4], [2.5, 0.0, 1.0], lights, 15, 3.0);
   assert.equal(res.status, 'selected');
   assert.equal(res.selectedEntityId, 'light.shared_ceiling');
+});
+
+test('selectPointingTarget uses exact ray-AABB intersection for linear box lights and handles NaN safely', () => {
+  const linearBar: LightFixture = {
+    id: 'led-bar',
+    name: 'Linear LED Bar',
+    entityId: 'light.led_bar',
+    shape: 'box',
+    center: [3.0, 2.0, 2.4],
+    size: [2.0, 0.1, 0.1],
+    enabled: true,
+    actionOverride: null,
+    clapCountOverride: null,
+  };
+
+  // Pointing straight at one end of the 2m bar (x=3.8, y=2.0, z=2.4) should hit the AABB
+  const directHit = selectPointingTarget([2.0, 2.0, 1.4], [1.8, 0.0, 1.0], [linearBar], 5);
+  assert.equal(directHit.status, 'selected');
+  assert.equal(directHit.candidates[0].rayHit, true);
+
+  // Pointing 0.6m off to the side in Y (y=2.6) must NOT falsely register a rayHit
+  const sideMiss = selectPointingTarget([3.0, 2.6, 1.4], [0.0, 0.0, 1.0], [linearBar], 5);
+  assert.equal(sideMiss.candidates[0]?.rayHit ?? false, false);
+
+  // NaN input safely yields no_target
+  const nanRes = selectPointingTarget([NaN, 0, 0], [1, 0, 0], [linearBar], 12);
+  assert.equal(nanRes.status, 'no_target');
+});
+
+test('getWallCornersRoom and schema validations reject invalid IDs and oversized markers', () => {
+  const north = getWallCornersRoom([4.0, 3.0, 2.4], 'north_ymax');
+  assert.deepEqual(north, [
+    [0, 3.0, 2.4],
+    [4.0, 3.0, 2.4],
+    [4.0, 3.0, 0],
+    [0, 3.0, 0],
+  ]);
+
+  assert.equal(
+    CharucoBoardSpecSchema.safeParse({
+      squaresX: 7,
+      squaresY: 5,
+      squareLengthM: 0.1,
+      markerLengthM: 0.1,
+      dictionary: 'DICT_4X4_50',
+    }).success,
+    false,
+  );
+
+  assert.equal(
+    RoomConfigSchema.safeParse({
+      roomId: '../escape',
+      name: 'Bad',
+      dimensions: [4, 3, 2.5],
+    }).success,
+    false,
+  );
 });
