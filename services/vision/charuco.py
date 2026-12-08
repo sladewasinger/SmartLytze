@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
 import cv2
@@ -25,7 +24,6 @@ class BoardSpec:
     dictionary: str = "DICT_4X4_50"
 
 
-@lru_cache(maxsize=16)
 def build_charuco(spec: BoardSpec) -> tuple[cv2.aruco.CharucoBoard, cv2.aruco.CharucoDetector]:
     if spec.squares_x < 3 or spec.squares_y < 3 or spec.squares_x > 20 or spec.squares_y > 20:
         raise ValueError("Board squaresX and squaresY must be between 3 and 20")

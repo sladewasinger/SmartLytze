@@ -14,6 +14,7 @@
     "dev:api": "npm run dev --workspace=@smartlytze/api",
     "dev:web": "npm run dev --workspace=@smartlytze/web",
     "dev:vision": "services\\vision\\.venv\\Scripts\\python.exe -u -m uvicorn --app-dir services/vision api:app --host 127.0.0.1 --port 8001",
-    "test:ts": "npm run build --workspace=@smartlytze/contracts && npm run build --workspace=@smartlytze/api && npm run test --workspace=@smartlytze/contracts && npm run test --workspace=@smartlytze/api"
+    "test:ts": "npm run build --workspace=@smartlytze/contracts && npm run build --workspace=@smartlytze/api && npm run test --workspace=@smartlytze/contracts && npm run test --workspace=@smartlytze/api",
+    "test:e2e": "node tests/test_e2e_smoke.mjs"
   }
 }

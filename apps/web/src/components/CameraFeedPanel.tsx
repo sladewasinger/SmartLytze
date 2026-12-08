@@ -88,7 +88,7 @@ export function CameraFeedPanel({
     imgEl.onerror = () => {
       if (active) setStreamError(true);
     };
-    imgEl.src = mjpegUrl;
+    imgEl.src = `${mjpegUrl}&_=${Date.now()}`;
 
     return () => {
       active = false;
