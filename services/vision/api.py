@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+import asyncio
+import base64
+import binascii
+from contextlib import asynccontextmanager
 import os
+import threading
 import time
 from typing import Any
 
-# Set low-latency video-only RTSP options before OpenCV initializes FFmpeg
+# Set low-latency video-only RTSP options with 5s timeout before OpenCV initializes FFmpeg
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|allowed_media_types;video|fflags;nobuffer|flags;low_delay|max_delay;200000|reorder_queue_size;0",
+    "rtsp_transport;tcp|timeout;5000000|allowed_media_types;video|fflags;nobuffer|flags;low_delay|max_delay;200000|reorder_queue_size;0",
 )
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from audio import AudioMonitorThread
 from capture import CameraStream, probe_audio_level, probe_stream
@@ -22,7 +28,6 @@ from charuco import (
     BoardSpec,
     calibrate_intrinsics,
     detect_charuco_corners,
-    encode_jpeg_b64,
     render_board_png,
     solve_extrinsics_from_board,
     solve_extrinsics_from_points,
@@ -36,27 +41,70 @@ from pose import (
     simulate_room_pose,
 )
 
-app = FastAPI(title="SmartLytze Vision Worker", version="0.1.0")
-
 DATA_DIR = os.environ.get("DATA_DIR", "./data")
 MODEL_DIR = os.path.join(DATA_DIR, "models")
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
+registry_lock = threading.Lock()
+shutdown_event = threading.Event()
 streams: dict[str, CameraStream] = {}
 audio_monitors: dict[str, AudioMonitorThread] = {}
+audio_configs: dict[str, tuple[list[int], float]] = {}
 pose_estimator = PoseEstimator(MODEL_DIR)
 pose_filter = TemporalPoseFilter()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    shutdown_event.clear()
+    try:
+        yield
+    finally:
+        shutdown_event.set()
+        with registry_lock:
+            cams = list(streams.values())
+            mons = list(audio_monitors.values())
+            streams.clear()
+            audio_monitors.clear()
+        for cam in cams:
+            cam.stop()
+        for mon in mons:
+            mon.stop()
+        pose_estimator.close_all()
+
+
+app = FastAPI(title="SmartLytze Vision Worker", version="0.1.0", lifespan=lifespan)
+
+
+def _decode_b64_image(image_b64: str) -> np.ndarray:
+    try:
+        raw = base64.b64decode(image_b64.split(",")[-1], validate=False)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 image payload") from exc
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image payload too large (max 20MB)")
+    arr = np.frombuffer(raw, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Could not decode uploaded image")
+    return frame
 
 
 def _spec_from_dict(d: dict[str, Any] | None) -> BoardSpec:
     if not d:
         return BoardSpec()
-    return BoardSpec(
+    spec = BoardSpec(
         squares_x=int(d.get("squaresX", 7)),
         squares_y=int(d.get("squaresY", 5)),
         square_length_m=float(d.get("squareLengthM", 0.12)),
         marker_length_m=float(d.get("markerLengthM", 0.09)),
         dictionary=str(d.get("dictionary", "DICT_4X4_50")),
     )
+    if spec.squares_x < 3 or spec.squares_y < 3 or spec.squares_x > 20 or spec.squares_y > 20:
+        raise HTTPException(status_code=400, detail="Board squaresX and squaresY must be between 3 and 20")
+    if spec.square_length_m <= 0 or spec.marker_length_m <= 0 or spec.marker_length_m >= spec.square_length_m:
+        raise HTTPException(status_code=400, detail="markerLengthM must be > 0 and smaller than squareLengthM")
+    return spec
 
 
 class ProbeRequest(BaseModel):
@@ -119,9 +167,11 @@ class TelemetryStepRequest(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    with registry_lock:
+        cam_items = list(streams.items())
     return {
         "ok": True,
-        "cameras": {cid: cam.status() for cid, cam in streams.items()},
+        "cameras": {cid: cam.status() for cid, cam in cam_items},
         "poseModel": pose_estimator.status(),
     }
 
@@ -143,50 +193,71 @@ def api_probe(req: ProbeRequest) -> dict[str, Any]:
     return res
 
 
+def _create_audio_monitor(camera_id: str, stream_url: str | None, enabled: bool) -> AudioMonitorThread:
+    mon = AudioMonitorThread(camera_id, stream_url if enabled else None, enabled=enabled)
+    cfg = audio_configs.get(camera_id)
+    if cfg:
+        mon.configure(cfg[0], cfg[1])
+    return mon
+
+
 @app.post("/cameras/register")
 def register_camera(req: RegisterCameraRequest) -> dict[str, Any]:
-    existing = streams.get(req.cameraId)
-    audio_existing = audio_monitors.get(req.cameraId)
     audio_enabled = req.audioTriggerEnabled and req.sourceType == "rtsp" and bool(req.streamUrl)
+    old_cam: CameraStream | None = None
+    old_audio: AudioMonitorThread | None = None
 
-    if existing and existing.source_type == req.sourceType and existing.stream_url == req.streamUrl:
-        if audio_existing is None or audio_existing.enabled != audio_enabled:
-            if audio_existing:
-                audio_existing.stop()
-            audio_monitors[req.cameraId] = AudioMonitorThread(
-                req.cameraId, req.streamUrl if audio_enabled else None, enabled=audio_enabled
-            )
-        return existing.status()
+    with registry_lock:
+        existing = streams.get(req.cameraId)
+        audio_existing = audio_monitors.get(req.cameraId)
 
-    if existing:
-        existing.stop()
-    if audio_existing:
-        audio_existing.stop()
+        if existing and existing.source_type == req.sourceType and existing.stream_url == req.streamUrl:
+            if audio_existing is None or audio_existing.enabled != audio_enabled:
+                old_audio = audio_existing
+                audio_monitors[req.cameraId] = _create_audio_monitor(
+                    req.cameraId, req.streamUrl, audio_enabled
+                )
+            status = existing.status()
+            if old_audio:
+                old_audio.stop()
+            return status
+
+        old_cam = existing
+        old_audio = audio_existing
+        cam = CameraStream(req.cameraId, req.sourceType, req.streamUrl)
+        streams[req.cameraId] = cam
+        audio_monitors[req.cameraId] = _create_audio_monitor(
+            req.cameraId, req.streamUrl, audio_enabled
+        )
+
+    if old_cam:
+        old_cam.stop()
+    if old_audio:
+        old_audio.stop()
     pose_estimator.reset_camera(req.cameraId)
-
-    cam = CameraStream(req.cameraId, req.sourceType, req.streamUrl)
-    streams[req.cameraId] = cam
-    audio_monitors[req.cameraId] = AudioMonitorThread(
-        req.cameraId, req.streamUrl if audio_enabled else None, enabled=audio_enabled
-    )
+    pose_filter.reset_camera(req.cameraId)
     return cam.status()
 
 
 @app.delete("/cameras/{camera_id}")
 def unregister_camera(camera_id: str) -> dict[str, Any]:
-    cam = streams.pop(camera_id, None)
+    with registry_lock:
+        cam = streams.pop(camera_id, None)
+        mon = audio_monitors.pop(camera_id, None)
+        audio_configs.pop(camera_id, None)
     if cam:
         cam.stop()
-    mon = audio_monitors.pop(camera_id, None)
     if mon:
         mon.stop()
     pose_estimator.reset_camera(camera_id)
+    pose_filter.reset_camera(camera_id)
     return {"removed": camera_id}
 
 
 @app.get("/cameras/{camera_id}/audio/status")
 def get_audio_status(camera_id: str) -> dict[str, Any]:
-    mon = audio_monitors.get(camera_id)
+    with registry_lock:
+        mon = audio_monitors.get(camera_id)
     if not mon:
         return {
             "cameraId": camera_id,
@@ -204,35 +275,39 @@ def get_audio_status(camera_id: str) -> dict[str, Any]:
 
 
 class AudioConfigRequest(BaseModel):
-    validClapCounts: list[int] = [3]
-    listenWindowSec: float = 5.0
+    validClapCounts: list[int] = Field(default_factory=lambda: [3])
+    listenWindowSec: float = Field(default=5.0, ge=2.0, le=15.0)
 
 
 class TestClapRequest(BaseModel):
-    clapCount: int | None = None
+    clapCount: int | None = Field(default=None, ge=2, le=5)
 
 
 @app.post("/cameras/{camera_id}/audio/config")
 def configure_audio(camera_id: str, req: AudioConfigRequest) -> dict[str, Any]:
-    mon = audio_monitors.get(camera_id)
-    if not mon:
-        mon = AudioMonitorThread(camera_id, None, enabled=False)
-        audio_monitors[camera_id] = mon
+    with registry_lock:
+        audio_configs[camera_id] = (list(req.validClapCounts), float(req.listenWindowSec))
+        mon = audio_monitors.get(camera_id)
+        if not mon:
+            mon = AudioMonitorThread(camera_id, None, enabled=False)
+            audio_monitors[camera_id] = mon
     return mon.configure(req.validClapCounts, req.listenWindowSec)
 
 
 @app.post("/cameras/{camera_id}/audio/test-clap")
 def test_clap_trigger(camera_id: str, req: TestClapRequest | None = None) -> dict[str, Any]:
-    mon = audio_monitors.get(camera_id)
-    if not mon:
-        mon = AudioMonitorThread(camera_id, None, enabled=False)
-        audio_monitors[camera_id] = mon
+    with registry_lock:
+        mon = audio_monitors.get(camera_id)
+        if not mon:
+            mon = _create_audio_monitor(camera_id, None, False)
+            audio_monitors[camera_id] = mon
     return mon.trigger_test(clap_count=req.clapCount if req else None)
 
 
 @app.post("/cameras/{camera_id}/audio/consume")
 def consume_clap_window(camera_id: str) -> dict[str, Any]:
-    mon = audio_monitors.get(camera_id)
+    with registry_lock:
+        mon = audio_monitors.get(camera_id)
     if not mon:
         return {"ok": True}
     return mon.consume_window()
@@ -240,147 +315,163 @@ def consume_clap_window(camera_id: str) -> dict[str, Any]:
 
 @app.post("/cameras/{camera_id}/sim-mode")
 def set_sim_mode(camera_id: str, req: SimModeRequest) -> dict[str, Any]:
-    cam = streams.get(camera_id)
+    with registry_lock:
+        cam = streams.get(camera_id)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not registered in vision worker")
-    cam.sim.mode = req.mode
-    cam.sim.sample_index = req.sampleIndex
-    if req.roomDimensions:
-        cam.sim.room_dimensions = req.roomDimensions
-    if req.boardSpec:
-        cam.sim.board_spec = _spec_from_dict(req.boardSpec)
-    if req.boardTopLeftRoom:
-        cam.sim.board_top_left_room = req.boardTopLeftRoom
-    if req.rightDirRoom:
-        cam.sim.right_dir_room = req.rightDirRoom
-    if req.upDirRoom:
-        cam.sim.up_dir_room = req.upDirRoom
-    if req.simCamPos:
-        cam.sim.sim_cam_pos = req.simCamPos
-    return {"ok": True, "mode": cam.sim.mode, "sampleIndex": cam.sim.sample_index}
+    return cam.update_sim(
+        mode=req.mode,
+        sample_index=req.sampleIndex,
+        room_dimensions=req.roomDimensions,
+        board_spec=_spec_from_dict(req.boardSpec) if req.boardSpec else None,
+        board_top_left_room=req.boardTopLeftRoom,
+        right_dir_room=req.rightDirRoom,
+        up_dir_room=req.upDirRoom,
+        sim_cam_pos=req.simCamPos,
+    )
+
+
+def _render_overlay_frame(
+    cam: CameraStream,
+    frame: np.ndarray,
+    seq: int,
+    overlay: str,
+    spec: BoardSpec,
+    max_width: int | None,
+    quality: int,
+) -> bytes | None:
+    if overlay == "charuco":
+        det = detect_charuco_corners(frame, spec, draw_overlay=True, include_preview=True)
+        return base64.b64decode(det["previewJpegB64"]) if det.get("previewJpegB64") else None
+
+    if overlay == "pose":
+        if cam.source_type == "simulated":
+            sim_snap = cam.sim_snapshot()
+            sim_pose = simulate_room_pose(
+                sim_snap.room_dimensions,
+                [],
+                time.monotonic(),
+                cam_pos_room=sim_snap.sim_cam_pos,
+            )
+            frame = draw_pose_overlay(frame, sim_pose["imageLandmarks"], "POSE: SIMULATED", "right")
+        elif seq > 0:
+            det_pose = pose_estimator.detect_image(frame, camera_id=cam.camera_id, frame_seq=seq)
+            if det_pose:
+                pt = select_pointing_arm(det_pose["hipRelativeLandmarks"], det_pose["imageLandmarks"])
+                arm_label = (
+                    f" | POINTING: {pt['arm'].upper()} ({pt['elbowAngleDeg']} deg)"
+                    if pt
+                    else " | ARMS RESTING"
+                )
+                frame = draw_pose_overlay(
+                    frame,
+                    det_pose["imageLandmarks"],
+                    f"POSE: LOCKED ({det_pose['poseConfidence']}){arm_label}",
+                    pt["arm"] if pt else None,
+                )
+            else:
+                st = pose_estimator.status()
+                msg = (
+                    f"POSE ERROR: {st['error']}"
+                    if st.get("error")
+                    else "POSE: READY (no person detected)"
+                )
+                frame = draw_pose_overlay(frame, None, msg)
+
+    if max_width is not None:
+        h_f, w_f = frame.shape[:2]
+        if w_f > max_width:
+            frame = cv2.resize(
+                frame, (max_width, int(round(h_f * float(max_width) / w_f))), interpolation=cv2.INTER_AREA
+            )
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    return buf.tobytes() if ok else None
 
 
 @app.get("/cameras/{camera_id}/frame.jpg")
 def get_frame_jpeg(
     camera_id: str,
     overlay: str = "none",
-    squaresX: int = 7,
-    squaresY: int = 5,
-    squareLengthM: float = 0.12,
-    markerLengthM: float = 0.09,
+    squaresX: int = Query(default=7, ge=3, le=20),
+    squaresY: int = Query(default=5, ge=3, le=20),
+    squareLengthM: float = Query(default=0.12, gt=0.0, le=1.0),
+    markerLengthM: float = Query(default=0.09, gt=0.0, le=0.9),
     dictionary: str = "DICT_4X4_50",
 ) -> Response:
-    cam = streams.get(camera_id)
+    with registry_lock:
+        cam = streams.get(camera_id)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not registered")
-    frame, _, _ = cam.get_frame()
-    if overlay == "charuco":
-        spec = BoardSpec(squaresX, squaresY, squareLengthM, markerLengthM, dictionary)
-        det = detect_charuco_corners(frame, spec, draw_overlay=True)
-        import base64
-
-        jpg = base64.b64decode(det["previewJpegB64"])
-        return Response(content=jpg, media_type="image/jpeg")
-    if overlay == "pose":
-        if cam.source_type == "simulated":
-            sim_pose = simulate_room_pose(cam.sim.room_dimensions, [], time.monotonic())
-            frame = draw_pose_overlay(frame, sim_pose["imageLandmarks"], "POSE: SIMULATED")
-        else:
-            det_pose = pose_estimator.detect_image(frame, camera_id=cam.camera_id)
-            if det_pose:
-                frame = draw_pose_overlay(
-                    frame,
-                    det_pose["imageLandmarks"],
-                    f"POSE: LOCKED (conf {det_pose['poseConfidence']})",
-                )
-            else:
-                st = pose_estimator.status()
-                msg = f"POSE ERROR: {st['error']}" if st.get("error") else "POSE: READY (no person detected)"
-                frame = draw_pose_overlay(frame, None, msg)
-
-    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-    if not ok:
+    spec = BoardSpec(squaresX, squaresY, squareLengthM, markerLengthM, dictionary)
+    frame, _, seq = cam.get_frame()
+    jpg = _render_overlay_frame(cam, frame, seq, overlay, spec, max_width=None, quality=80)
+    if not jpg:
         raise HTTPException(status_code=500, detail="JPEG encode failed")
-    return Response(content=buf.tobytes(), media_type="image/jpeg")
+    return Response(content=jpg, media_type="image/jpeg")
 
 
 @app.get("/cameras/{camera_id}/stream.mjpeg")
-def stream_mjpeg(
+async def stream_mjpeg(
+    request: Request,
     camera_id: str,
     overlay: str = "none",
-    squaresX: int = 7,
-    squaresY: int = 5,
-    squareLengthM: float = 0.12,
-    markerLengthM: float = 0.09,
+    squaresX: int = Query(default=7, ge=3, le=20),
+    squaresY: int = Query(default=5, ge=3, le=20),
+    squareLengthM: float = Query(default=0.12, gt=0.0, le=1.0),
+    markerLengthM: float = Query(default=0.09, gt=0.0, le=0.9),
     dictionary: str = "DICT_4X4_50",
 ) -> StreamingResponse:
-    cam = streams.get(camera_id)
+    with registry_lock:
+        cam = streams.get(camera_id)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not registered")
+    spec = BoardSpec(squaresX, squaresY, squareLengthM, markerLengthM, dictionary)
 
-    def gen():
-        import base64
+    async def gen():
+        last_seq = -1
+        last_jpg: bytes | None = None
+        while not shutdown_event.is_set():
+            if await request.is_disconnected():
+                break
+            with registry_lock:
+                if streams.get(camera_id) is not cam:
+                    break
 
-        spec = BoardSpec(squaresX, squaresY, squareLengthM, markerLengthM, dictionary)
-        while camera_id in streams:
-            frame, _, _ = cam.get_frame()
-            if overlay == "charuco":
-                det = detect_charuco_corners(frame, spec, draw_overlay=True)
-                jpg_bytes = base64.b64decode(det["previewJpegB64"])
+            frame, _, seq = await run_in_threadpool(cam.get_frame)
+            if cam.source_type != "simulated" and seq == last_seq and last_jpg is not None:
+                jpg_bytes = last_jpg
+            else:
+                jpg_bytes = await run_in_threadpool(
+                    _render_overlay_frame, cam, frame, seq, overlay, spec, 720, 62
+                )
+                if jpg_bytes:
+                    last_seq = seq
+                    last_jpg = jpg_bytes
+            if jpg_bytes:
                 yield (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n\r\n" + jpg_bytes + b"\r\n"
                 )
-                time.sleep(0.12)
-                continue
-
-            if overlay == "pose":
-                if cam.source_type == "simulated":
-                    sim_pose = simulate_room_pose(cam.sim.room_dimensions, [], time.monotonic())
-                    frame = draw_pose_overlay(frame, sim_pose["imageLandmarks"], "POSE: SIMULATED", "right")
-                else:
-                    det_pose = pose_estimator.detect_image(frame, camera_id=cam.camera_id)
-                    if det_pose:
-                        pt = select_pointing_arm(det_pose["hipRelativeLandmarks"], det_pose["imageLandmarks"])
-                        arm_label = f" | POINTING: {pt['arm'].upper()} ({pt['elbowAngleDeg']}°)" if pt else " | ARMS RESTING"
-                        frame = draw_pose_overlay(
-                            frame,
-                            det_pose["imageLandmarks"],
-                            f"POSE: LOCKED ({det_pose['poseConfidence']}){arm_label}",
-                            pt["arm"] if pt else None,
-                        )
-                    else:
-                        st = pose_estimator.status()
-                        msg = (
-                            f"POSE ERROR: {st['error']}"
-                            if st.get("error")
-                            else "POSE: READY (no person detected)"
-                        )
-                        frame = draw_pose_overlay(frame, None, msg)
-            h_f, w_f = frame.shape[:2]
-            if w_f > 720:
-                frame = cv2.resize(frame, (720, int(round(h_f * 720.0 / w_f))), interpolation=cv2.INTER_AREA)
-            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 62])
-            if ok:
-                yield (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n\r\n" + buf.tobytes() + b"\r\n"
-                )
-            time.sleep(0.12)
+            await asyncio.sleep(0.12)
 
     return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
 @app.get("/charuco/board.png")
 def charuco_board_png(
-    squaresX: int = 7,
-    squaresY: int = 5,
-    squareLengthM: float = 0.12,
-    markerLengthM: float = 0.09,
+    squaresX: int = Query(default=7, ge=3, le=20),
+    squaresY: int = Query(default=5, ge=3, le=20),
+    squareLengthM: float = Query(default=0.12, gt=0.0, le=1.0),
+    markerLengthM: float = Query(default=0.09, gt=0.0, le=0.9),
     dictionary: str = "DICT_4X4_50",
 ) -> Response:
+    if markerLengthM >= squareLengthM:
+        raise HTTPException(status_code=400, detail="markerLengthM must be smaller than squareLengthM")
     spec = BoardSpec(squaresX, squaresY, squareLengthM, markerLengthM, dictionary)
-    png_bytes = render_board_png(spec)
+    try:
+        png_bytes = render_board_png(spec)
+    except (ValueError, cv2.error) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(content=png_bytes, media_type="image/png")
 
 
@@ -388,37 +479,46 @@ def charuco_board_png(
 def api_intrinsics_detect(req: IntrinsicsDetectRequest) -> dict[str, Any]:
     spec = _spec_from_dict(req.boardSpec)
     if req.imageB64:
-        import base64
-
-        raw = base64.b64decode(req.imageB64.split(",")[-1])
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if frame is None:
-            raise HTTPException(status_code=400, detail="Could not decode uploaded image")
+        frame = _decode_b64_image(req.imageB64)
     else:
-        cam = streams.get(req.cameraId)
+        with registry_lock:
+            cam = streams.get(req.cameraId)
         if not cam:
             raise HTTPException(status_code=404, detail="Camera not registered")
         frame, _, _ = cam.get_frame()
-    return detect_charuco_corners(frame, spec, draw_overlay=True)
+    try:
+        return detect_charuco_corners(frame, spec, draw_overlay=True)
+    except (ValueError, cv2.error) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/calibration/intrinsics/detect-upload")
 async def api_intrinsics_detect_upload(
     file: UploadFile = File(...),
-    squaresX: int = 7,
-    squaresY: int = 5,
-    squareLengthM: float = 0.12,
-    markerLengthM: float = 0.09,
+    squaresX: int = Query(default=7, ge=3, le=20),
+    squaresY: int = Query(default=5, ge=3, le=20),
+    squareLengthM: float = Query(default=0.12, gt=0.0, le=1.0),
+    markerLengthM: float = Query(default=0.09, gt=0.0, le=0.9),
     dictionary: str = "DICT_4X4_50",
 ) -> dict[str, Any]:
-    data = await file.read()
-    arr = np.frombuffer(data, dtype=np.uint8)
-    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if frame is None:
-        raise HTTPException(status_code=400, detail="Invalid image file")
+    if markerLengthM >= squareLengthM:
+        raise HTTPException(status_code=400, detail="markerLengthM must be smaller than squareLengthM")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded image exceeds 20MB limit")
     spec = BoardSpec(squaresX, squaresY, squareLengthM, markerLengthM, dictionary)
-    return detect_charuco_corners(frame, spec, draw_overlay=True)
+
+    def _run() -> dict[str, Any]:
+        arr = np.frombuffer(data, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise HTTPException(status_code=400, detail="Invalid image file")
+        return detect_charuco_corners(frame, spec, draw_overlay=True)
+
+    try:
+        return await run_in_threadpool(_run)
+    except (ValueError, cv2.error) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/calibration/intrinsics/solve")
@@ -426,7 +526,7 @@ def api_intrinsics_solve(req: IntrinsicsSolveRequest) -> dict[str, Any]:
     spec = _spec_from_dict(req.boardSpec)
     try:
         return calibrate_intrinsics(req.samples, spec, req.imageWidth, req.imageHeight)
-    except ValueError as exc:
+    except (ValueError, cv2.error) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -434,15 +534,10 @@ def api_intrinsics_solve(req: IntrinsicsSolveRequest) -> dict[str, Any]:
 def api_extrinsics_solve(req: ExtrinsicsSolveRequest) -> dict[str, Any]:
     spec = _spec_from_dict(req.boardSpec)
     if req.imageB64:
-        import base64
-
-        raw = base64.b64decode(req.imageB64.split(",")[-1])
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if frame is None:
-            raise HTTPException(status_code=400, detail="Invalid uploaded image")
+        frame = _decode_b64_image(req.imageB64)
     else:
-        cam = streams.get(req.cameraId)
+        with registry_lock:
+            cam = streams.get(req.cameraId)
         if not cam:
             raise HTTPException(status_code=404, detail="Camera not registered")
         frame, _, _ = cam.get_frame()
@@ -458,7 +553,7 @@ def api_extrinsics_solve(req: ExtrinsicsSolveRequest) -> dict[str, Any]:
             req.upDirRoom,
             req.roomDimensions,
         )
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, cv2.error) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -473,7 +568,8 @@ class ExtrinsicsPointsSolveRequest(BaseModel):
 
 @app.post("/calibration/extrinsics/solve-points")
 def api_extrinsics_solve_points(req: ExtrinsicsPointsSolveRequest) -> dict[str, Any]:
-    cam = streams.get(req.cameraId)
+    with registry_lock:
+        cam = streams.get(req.cameraId)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not registered")
     frame, _, _ = cam.get_frame()
@@ -486,19 +582,21 @@ def api_extrinsics_solve_points(req: ExtrinsicsPointsSolveRequest) -> dict[str, 
             req.distCoeffs,
             req.roomDimensions,
         )
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, cv2.error) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/telemetry/step")
 def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
-    cam = streams.get(req.cameraId)
+    if len(req.roomDimensions) != 3:
+        raise HTTPException(status_code=400, detail="roomDimensions must have 3 elements [L, W, H]")
+    with registry_lock:
+        cam = streams.get(req.cameraId)
+        mon = audio_monitors.get(req.cameraId)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not registered")
 
-    mon = audio_monitors.get(req.cameraId)
-    audio_active = mon.is_inference_active() if mon else False
-    active_clap_count = mon.active_clap_count() if mon else None
+    audio_active, active_clap_count = mon.inference_state() if mon else (False, None)
 
     if not req.inferenceEnabled or (req.clapGated and not audio_active):
         return {
@@ -515,11 +613,12 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
 
     if cam.source_type == "simulated":
         ext = (req.calibration or {}).get("extrinsics")
+        sim_snap = cam.sim_snapshot()
         pose = simulate_room_pose(
             req.roomDimensions,
             req.lights,
             time.monotonic(),
-            cam_pos_room=cam.sim.sim_cam_pos,
+            cam_pos_room=sim_snap.sim_cam_pos,
             R_room_to_cam=ext.get("roomToCameraR") if ext else None,
             t_room_to_cam=ext.get("roomToCameraT") if ext else None,
             K_list=(req.calibration or {}).get("cameraMatrix"),
@@ -527,12 +626,26 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
         )
         return {
             **pose,
+            "activeClapCount": active_clap_count,
             "frameSeq": cam.status()["frameSeq"],
             "timestampMonotonicMs": time.monotonic() * 1000.0,
         }
 
     frame, ts_ms, seq = cam.get_frame()
-    det = pose_estimator.detect_image(frame, camera_id=cam.camera_id)
+    if seq == 0:
+        return {
+            "imageLandmarks": None,
+            "hipRelativeLandmarks": None,
+            "roomSpaceLandmarks": None,
+            "poseConfidence": None,
+            "localizationMethod": "none",
+            "pointingRay": None,
+            "activeClapCount": active_clap_count,
+            "frameSeq": 0,
+            "timestampMonotonicMs": ts_ms,
+        }
+
+    det = pose_estimator.detect_image(frame, camera_id=cam.camera_id, frame_seq=seq)
     if not det:
         return {
             "imageLandmarks": None,
@@ -541,12 +654,13 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
             "poseConfidence": None,
             "localizationMethod": "none",
             "pointingRay": None,
+            "activeClapCount": active_clap_count,
             "frameSeq": seq,
             "timestampMonotonicMs": ts_ms,
         }
 
     cal = req.calibration
-    if cal and cal.get("extrinsics"):
+    if cal and cal.get("extrinsics") and cal.get("cameraMatrix") and cal.get("distCoeffs") is not None:
         ext = cal["extrinsics"]
         room_lms, method = floor_anchor_localize(
             det["imageLandmarks"],
@@ -561,7 +675,7 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
         L, W, _ = req.roomDimensions
         offset = np.array([L * 0.5, W * 0.5, 1.0], dtype=np.float64)
         room_lms = (np.array(det["hipRelativeLandmarks"], dtype=np.float64) + offset).tolist()
-        method = "pnp_fallback"
+        method = "center_fallback"
 
     pointing = select_pointing_arm(room_lms, det["imageLandmarks"])
     smoothed_lms, smoothed_pointing = pose_filter.smooth(

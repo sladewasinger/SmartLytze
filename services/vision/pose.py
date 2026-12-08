@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
+import shutil
 import threading
 import time
 import urllib.request
@@ -11,6 +13,8 @@ import cv2
 import numpy as np
 
 from capture import default_sim_intrinsics, look_at_room_to_camera
+
+logger = logging.getLogger("smartlytze.vision.pose")
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
@@ -34,74 +38,128 @@ class PoseEstimator:
         self.model_path = os.path.join(model_dir, "pose_landmarker_lite.task")
         self._image_landmarker: Any = None
         self._video_landmarkers: dict[str, Any] = {}
+        self._camera_locks: dict[str, threading.Lock] = {}
         self._last_ts_ms: dict[str, int] = {}
         self._load_error: str | None = None
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+        self._download_lock = threading.Lock()
+        self._cache: dict[str, tuple[float, int | None, dict[str, Any] | None]] = {}
 
-    def _create_landmarker(self, video_mode: bool) -> Any:
-        import mediapipe as mp
-
-        base_opts = mp.tasks.BaseOptions(model_asset_path=self.model_path)
-        mode = (
-            mp.tasks.vision.RunningMode.VIDEO
-            if video_mode
-            else mp.tasks.vision.RunningMode.IMAGE
-        )
-        opts = mp.tasks.vision.PoseLandmarkerOptions(
-            base_options=base_opts,
-            running_mode=mode,
-            num_poses=1,
-            min_pose_detection_confidence=0.60,
-            min_pose_presence_confidence=0.60,
-            min_tracking_confidence=0.55,
-        )
-        return mp.tasks.vision.PoseLandmarker.create_from_options(opts)
+    def _download_model_atomic(self) -> None:
+        os.makedirs(self.model_dir, exist_ok=True)
+        tmp_path = f"{self.model_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with urllib.request.urlopen(MODEL_URL, timeout=60) as resp, open(tmp_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            os.replace(tmp_path, self.model_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def ensure_loaded(self, allow_download: bool = False) -> bool:
         with self._lock:
             if self._image_landmarker is not None:
                 return True
-            if not os.path.exists(self.model_path):
-                if not allow_download:
-                    return False
-                os.makedirs(self.model_dir, exist_ok=True)
-                urllib.request.urlretrieve(MODEL_URL, self.model_path)
 
+        if not os.path.exists(self.model_path):
+            if not allow_download:
+                return False
+            with self._download_lock:
+                if not os.path.exists(self.model_path):
+                    try:
+                        self._download_model_atomic()
+                    except Exception as exc:
+                        with self._lock:
+                            self._load_error = f"Model download failed: {exc}"
+                        return False
+
+        with self._lock:
+            if self._image_landmarker is not None:
+                return True
             try:
                 self._image_landmarker = self._create_landmarker(video_mode=False)
                 self._load_error = None
                 return True
             except Exception as exc:
                 self._load_error = str(exc)
+                if allow_download and os.path.exists(self.model_path):
+                    # Remove potentially corrupt/truncated model file so next download retries cleanly
+                    try:
+                        os.remove(self.model_path)
+                    except OSError:
+                        pass
                 return False
 
-    def reset_camera(self, camera_id: str) -> None:
+    def _get_camera_lock(self, camera_id: str) -> threading.Lock:
         with self._lock:
-            lm = self._video_landmarkers.pop(camera_id, None)
+            lock = self._camera_locks.get(camera_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._camera_locks[camera_id] = lock
+            return lock
+
+    def reset_camera(self, camera_id: str) -> None:
+        cam_lock = self._get_camera_lock(camera_id)
+        with cam_lock:
+            with self._lock:
+                lm = self._video_landmarkers.pop(camera_id, None)
+                self._last_ts_ms.pop(camera_id, None)
+                self._cache.pop(camera_id, None)
             if lm is not None:
                 try:
                     lm.close()
                 except Exception:
                     pass
-            self._last_ts_ms.pop(camera_id, None)
-            self._cache.pop(camera_id, None)
+
+    def close_all(self) -> None:
+        with self._lock:
+            lms = list(self._video_landmarkers.values())
+            self._video_landmarkers.clear()
+            self._last_ts_ms.clear()
+            self._cache.clear()
+            img_lm = self._image_landmarker
+            self._image_landmarker = None
+        for lm in lms:
+            try:
+                lm.close()
+            except Exception:
+                pass
+        if img_lm is not None:
+            try:
+                img_lm.close()
+            except Exception:
+                pass
 
     def status(self) -> dict[str, Any]:
+        with self._lock:
+            loaded = self._image_landmarker is not None or len(self._video_landmarkers) > 0
+            trackers = list(self._video_landmarkers.keys())
+            err = self._load_error
         return {
             "modelPresent": os.path.exists(self.model_path),
             "modelPath": self.model_path,
-            "loaded": self._image_landmarker is not None or len(self._video_landmarkers) > 0,
-            "videoTrackers": list(self._video_landmarkers.keys()),
-            "error": self._load_error,
+            "loaded": loaded,
+            "videoTrackers": trackers,
+            "error": err,
         }
 
-    def detect_image(self, bgr: np.ndarray, camera_id: str | None = None) -> dict[str, Any] | None:
+    def detect_image(
+        self,
+        bgr: np.ndarray,
+        camera_id: str | None = None,
+        frame_seq: int | None = None,
+    ) -> dict[str, Any] | None:
         now = time.monotonic()
         if camera_id:
-            cached = self._cache.get(camera_id)
-            if cached and (now - cached[0]) < 0.08:
-                return cached[1]
+            with self._lock:
+                cached = self._cache.get(camera_id)
+            if cached and (
+                (frame_seq is not None and cached[1] == frame_seq) or (now - cached[0]) < 0.08
+            ):
+                return cached[2]
 
         if not self.ensure_loaded(allow_download=False):
             return None
@@ -117,22 +175,52 @@ class PoseEstimator:
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-        with self._lock:
-            if camera_id:
-                landmarker = self._video_landmarkers.get(camera_id)
-                if landmarker is None:
-                    landmarker = self._create_landmarker(video_mode=True)
-                    self._video_landmarkers[camera_id] = landmarker
-                prev_ts = self._last_ts_ms.get(camera_id, 0)
-                ts_ms = max(prev_ts + 1, int(now * 1000))
-                self._last_ts_ms[camera_id] = ts_ms
-                res = landmarker.detect_for_video(mp_img, ts_ms)
-            else:
-                res = self._image_landmarker.detect(mp_img)
+        if camera_id:
+            cam_lock = self._get_camera_lock(camera_id)
+            with cam_lock:
+                now = time.monotonic()
+                with self._lock:
+                    cached = self._cache.get(camera_id)
+                if cached and (
+                    (frame_seq is not None and cached[1] == frame_seq) or (now - cached[0]) < 0.08
+                ):
+                    return cached[2]
+                try:
+                    with self._lock:
+                        landmarker = self._video_landmarkers.get(camera_id)
+                        if landmarker is None:
+                            landmarker = self._create_landmarker(video_mode=True)
+                            self._video_landmarkers[camera_id] = landmarker
+                        prev_ts = self._last_ts_ms.get(camera_id, 0)
+                        ts_ms = max(prev_ts + 1, int(now * 1000))
+                    res = landmarker.detect_for_video(mp_img, ts_ms)
+                    with self._lock:
+                        self._last_ts_ms[camera_id] = ts_ms
+                except Exception as exc:
+                    logger.warning("MediaPipe VIDEO detection failed for %s: %s", camera_id, exc)
+                    with self._lock:
+                        bad = self._video_landmarkers.pop(camera_id, None)
+                        self._last_ts_ms.pop(camera_id, None)
+                    if bad is not None:
+                        try:
+                            bad.close()
+                        except Exception:
+                            pass
+                    return None
+        else:
+            with self._lock:
+                if self._image_landmarker is None:
+                    return None
+                try:
+                    res = self._image_landmarker.detect(mp_img)
+                except Exception as exc:
+                    logger.warning("MediaPipe IMAGE detection failed: %s", exc)
+                    return None
 
         if not res.pose_landmarks:
             if camera_id:
-                self._cache[camera_id] = (now, None)
+                with self._lock:
+                    self._cache[camera_id] = (now, frame_seq, None)
             return None
 
         lm = res.pose_landmarks[0]
@@ -147,7 +235,8 @@ class PoseEstimator:
 
         if not _is_plausible_human_pose(img_lms, w, h):
             if camera_id:
-                self._cache[camera_id] = (now, None)
+                with self._lock:
+                    self._cache[camera_id] = (now, frame_seq, None)
             return None
 
         # MediaPipe pose_world_landmarks is in OpenCV camera-aligned axes:
@@ -172,7 +261,8 @@ class PoseEstimator:
             "poseConfidence": round(float(np.mean(vis_vals)), 3),
         }
         if camera_id:
-            self._cache[camera_id] = (now, result)
+            with self._lock:
+                self._cache[camera_id] = (now, frame_seq, result)
         return result
 
 
@@ -289,13 +379,18 @@ def select_pointing_arm(
 
 
 class TemporalPoseFilter:
-    """Per-camera EMA smoother for 3D landmarks and pointing ray to suppress jitter."""
+    """Thread-safe per-camera EMA smoother for 3D landmarks and pointing ray to suppress jitter."""
 
     def __init__(self, landmark_alpha: float = 0.45, ray_alpha: float = 0.30, reset_gap_sec: float = 0.65):
         self.landmark_alpha = landmark_alpha
         self.ray_alpha = ray_alpha
         self.reset_gap_sec = reset_gap_sec
+        self._lock = threading.Lock()
         self._state: dict[str, dict[str, Any]] = {}
+
+    def reset_camera(self, camera_id: str) -> None:
+        with self._lock:
+            self._state.pop(camera_id, None)
 
     def smooth(
         self,
@@ -304,44 +399,45 @@ class TemporalPoseFilter:
         pointing: dict[str, Any] | None,
         now_sec: float,
     ) -> tuple[list[list[float]], dict[str, Any] | None]:
-        st = self._state.get(camera_id)
         lms_arr = np.array(room_landmarks, dtype=np.float64)
+        with self._lock:
+            st = self._state.get(camera_id)
 
-        if st is None or (now_sec - st["ts"]) > self.reset_gap_sec:
-            smoothed_lms = lms_arr
-            smoothed_ray = pointing
-        else:
-            a = self.landmark_alpha
-            smoothed_lms = a * lms_arr + (1.0 - a) * st["lms"]
-
-            if pointing is None:
-                smoothed_ray = None
-            elif st["ray"] is None or st["ray"].get("arm") != pointing.get("arm"):
+            if st is None or (now_sec - st["ts"]) > self.reset_gap_sec or now_sec < st["ts"]:
+                smoothed_lms = lms_arr
                 smoothed_ray = pointing
             else:
-                ra = self.ray_alpha
-                prev_o = np.array(st["ray"]["origin"], dtype=np.float64)
-                prev_d = np.array(st["ray"]["direction"], dtype=np.float64)
-                cur_o = np.array(pointing["origin"], dtype=np.float64)
-                cur_d = np.array(pointing["direction"], dtype=np.float64)
+                a = self.landmark_alpha
+                smoothed_lms = a * lms_arr + (1.0 - a) * st["lms"]
 
-                o_filt = ra * cur_o + (1.0 - ra) * prev_o
-                d_filt = ra * cur_d + (1.0 - ra) * prev_d
-                d_norm = float(np.linalg.norm(d_filt))
-                if d_norm > 1e-6:
-                    d_filt = d_filt / d_norm
-                smoothed_ray = {
-                    **pointing,
-                    "origin": [round(float(v), 4) for v in o_filt],
-                    "direction": [round(float(v), 5) for v in d_filt],
-                }
+                if pointing is None:
+                    smoothed_ray = None
+                elif st["ray"] is None or st["ray"].get("arm") != pointing.get("arm"):
+                    smoothed_ray = pointing
+                else:
+                    ra = self.ray_alpha
+                    prev_o = np.array(st["ray"]["origin"], dtype=np.float64)
+                    prev_d = np.array(st["ray"]["direction"], dtype=np.float64)
+                    cur_o = np.array(pointing["origin"], dtype=np.float64)
+                    cur_d = np.array(pointing["direction"], dtype=np.float64)
 
-        self._state[camera_id] = {
-            "ts": now_sec,
-            "lms": smoothed_lms,
-            "ray": smoothed_ray,
-        }
-        return [[round(float(v), 4) for v in row] for row in smoothed_lms.tolist()], smoothed_ray
+                    o_filt = ra * cur_o + (1.0 - ra) * prev_o
+                    d_filt = ra * cur_d + (1.0 - ra) * prev_d
+                    d_norm = float(np.linalg.norm(d_filt))
+                    if d_norm > 1e-6:
+                        d_filt = d_filt / d_norm
+                    smoothed_ray = {
+                        **pointing,
+                        "origin": [round(float(v), 4) for v in o_filt],
+                        "direction": [round(float(v), 5) for v in d_filt],
+                    }
+
+            self._state[camera_id] = {
+                "ts": now_sec,
+                "lms": smoothed_lms,
+                "ray": smoothed_ray,
+            }
+            return [[round(float(v), 4) for v in row] for row in smoothed_lms.tolist()], smoothed_ray
 
 
 def simulate_room_pose(
@@ -418,9 +514,13 @@ def simulate_room_pose(
         K, dist = default_sim_intrinsics(1280, 720)
 
     rvec, _ = cv2.Rodrigues(R)
+    cam_pts_sim = (R @ pts.T + t_vec.reshape(3, 1)).T
     proj, _ = cv2.projectPoints(pts, rvec, t_vec, K, dist)
     proj_2d = proj.reshape(-1, 2)
-    img_lms = [[round(float(x), 1), round(float(y), 1), 0.96] for x, y in proj_2d]
+    img_lms = [
+        [round(float(x), 1), round(float(y), 1), 0.96 if float(cam_pts_sim[i, 2]) > 0.1 else 0.0]
+        for i, (x, y) in enumerate(proj_2d)
+    ]
 
     return {
         "imageLandmarks": img_lms,
@@ -462,40 +562,54 @@ def floor_anchor_localize(
     rel_room = (R.T @ cam_rel.T).T
 
     cam_pos = -R.T @ t_vec
-    foot_indices = [29, 30, 31, 32, 27, 28]
+    L, W, _ = room_dimensions or [4.8, 3.9, 2.5]
     anchors_room: list[np.ndarray] = []
     anchors_rel_room: list[np.ndarray] = []
 
-    for idx in foot_indices:
-        u, v, vis = image_landmarks[idx]
-        if vis < 0.45:
-            continue
-        undist = cv2.undistortPoints(np.array([[[u, v]]], dtype=np.float64), K, dist)
-        ray_cam = np.array([undist[0, 0, 0], undist[0, 0, 1], 1.0], dtype=np.float64)
-        ray_room = R.T @ ray_cam
-        if abs(ray_room[2]) < 1e-4:
-            continue
-        s = -cam_pos[2] / ray_room[2]
-        if s <= 0.1 or s > 15.0:
-            continue
-        hit_floor = cam_pos + s * ray_room
-        anchors_room.append(hit_floor)
-        anchors_rel_room.append(rel_room[idx])
+    def _collect_plane_anchors(indices: list[int], plane_z: float) -> None:
+        for idx in indices:
+            if idx >= len(image_landmarks) or idx >= len(rel_room):
+                continue
+            u, v, vis = image_landmarks[idx]
+            if vis < 0.45:
+                continue
+            undist = cv2.undistortPoints(np.array([[[u, v]]], dtype=np.float64), K, dist)
+            ray_cam = np.array([undist[0, 0, 0], undist[0, 0, 1], 1.0], dtype=np.float64)
+            ray_room = R.T @ ray_cam
+            if abs(ray_room[2]) < 1e-4:
+                continue
+            s = (plane_z - cam_pos[2]) / ray_room[2]
+            if s <= 0.1 or s > 15.0:
+                continue
+            hit = cam_pos + s * ray_room
+            # Reject horizon outliers landing far outside the room footprint
+            if hit[0] < -0.75 or hit[0] > L + 0.75 or hit[1] < -0.75 or hit[1] > W + 0.75:
+                continue
+            anchors_room.append(hit)
+            anchors_rel_room.append(rel_room[idx])
+
+    # Prefer heels/toes on Z=0; fall back to ankles on Z=0.08 only if fewer than 2 foot points are visible
+    _collect_plane_anchors([29, 30, 31, 32], plane_z=0.0)
+    if len(anchors_room) < 2:
+        _collect_plane_anchors([27, 28], plane_z=0.08)
 
     if len(anchors_room) >= 2:
-        mean_room = np.mean(anchors_room, axis=0)
-        mean_rel = np.mean(anchors_rel_room, axis=0)
-        offset = mean_room - mean_rel
+        med_room = np.median(anchors_room, axis=0)
+        med_rel = np.median(anchors_rel_room, axis=0)
+        offset = med_room - med_rel
         # Plant lowest visible foot on floor plane Z = 0
         min_foot_z = min(float(p[2]) for p in anchors_rel_room)
         offset[2] = -min_foot_z
         room_pts = (rel_room + offset).tolist()
         return [[round(v, 4) for v in row] for row in room_pts], "floor_anchor"
 
-    # Real solvePnP fallback using reliable visible joints in camera-aligned frame
+    # Real solvePnP fallback using core torso/limb joints in camera-aligned frame
+    core_joint_indices = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
     obj_pts = []
     img_pts = []
-    for idx in range(min(len(image_landmarks), len(hip_relative_cam_landmarks))):
+    for idx in core_joint_indices:
+        if idx >= len(image_landmarks) or idx >= len(hip_relative_cam_landmarks):
+            continue
         u, v, vis = image_landmarks[idx]
         if vis >= 0.45:
             obj_pts.append(hip_relative_cam_landmarks[idx])
@@ -505,18 +619,34 @@ def floor_anchor_localize(
         obj_arr = np.array(obj_pts, dtype=np.float64)
         img_arr = np.array(img_pts, dtype=np.float64).reshape(-1, 1, 2)
         try:
-            ok, rvec_b, tvec_b = cv2.solvePnP(obj_arr, img_arr, K, dist, flags=cv2.SOLVEPNP_EPNP)
-            if ok and float(tvec_b[2, 0]) > 0.25 and float(tvec_b[2, 0]) < 15.0:
+            # Since hip_relative_cam_landmarks is already camera-aligned (R_b ~ I),
+            # initialize iterative PnP near identity rotation to avoid 180-deg flip ambiguities.
+            rvec_init = np.zeros((3, 1), dtype=np.float64)
+            tvec_init = np.array([[0.0], [0.0], [2.5]], dtype=np.float64)
+            ok, rvec_b, tvec_b = cv2.solvePnP(
+                obj_arr,
+                img_arr,
+                K,
+                dist,
+                rvec=rvec_init,
+                tvec=tvec_init,
+                useExtrinsicGuess=True,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+            if ok and 0.25 < float(tvec_b[2, 0]) < 15.0:
+                proj_check, _ = cv2.projectPoints(obj_arr, rvec_b, tvec_b, K, dist)
+                reproj_err = float(cv2.norm(img_arr, proj_check, cv2.NORM_L2) / np.sqrt(len(obj_arr)))
                 R_b, _ = cv2.Rodrigues(rvec_b)
-                cam_pts = (R_b @ cam_rel.T + tvec_b.reshape(3, 1)).T
-                room_pts = (R.T @ (cam_pts.T - t_vec.reshape(3, 1))).T
-                return [[round(v, 4) for v in row] for row in room_pts.tolist()], "pnp_fallback"
+                # Ensure rotation stays reasonably close to camera alignment (trace(R_b) > 1.0 => angle < ~90 deg)
+                if reproj_err < 60.0 and float(np.trace(R_b)) > 1.0:
+                    cam_pts = (R_b @ cam_rel.T + tvec_b.reshape(3, 1)).T
+                    room_pts = (R.T @ (cam_pts.T - t_vec.reshape(3, 1))).T
+                    return [[round(v, 4) for v in row] for row in room_pts.tolist()], "pnp_fallback"
         except cv2.error:
             pass
 
-    L, W, _ = room_dimensions or [4.8, 3.9, 2.5]
     room_pts = (rel_room + np.array([L * 0.5, W * 0.5, 1.0])).tolist()
-    return [[round(v, 4) for v in row] for row in room_pts], "pnp_fallback"
+    return [[round(v, 4) for v in row] for row in room_pts], "center_fallback"
 
 
 def draw_pose_overlay(

@@ -84,3 +84,27 @@ def test_solve_extrinsics_from_four_wall_corners():
     assert res["reprojectionErrorPx"] < 1.0
     pos_err = np.linalg.norm(np.array(res["cameraPositionRoom"]) - true_cam)
     assert pos_err < 0.03, f"4-corner camera position error too large: {pos_err}m"
+    assert res["rawSnapshotJpegB64"]
+
+
+def test_solve_extrinsics_from_four_nonplanar_points_and_url_security():
+    import cv2
+    from capture import redact_stream_credentials, validate_stream_url
+
+    room_dims = [4.8, 3.9, 2.5]
+    true_cam = np.array([2.2, 0.25, 2.1], dtype=np.float64)
+    R, t_vec = look_at_room_to_camera(true_cam, np.array([2.4, 3.9, 1.2]))
+    K, dist = default_sim_intrinsics(1280, 720)
+
+    # 4 non-planar points (3 on North wall + 1 on East wall) — previously crashed OpenCV DLT
+    pts_3d = np.array([[0.0, 3.9, 2.5], [4.8, 3.9, 2.5], [4.8, 3.9, 0.0], [4.8, 2.0, 0.0]], dtype=np.float64)
+    rvec, _ = cv2.Rodrigues(R)
+    proj, _ = cv2.projectPoints(pts_3d, rvec, t_vec, K, dist)
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    res = solve_extrinsics_from_points(blank, proj.reshape(-1, 2).tolist(), pts_3d.tolist(), K.tolist(), dist.tolist(), room_dims)
+    assert res["reprojectionErrorPx"] < 2.0
+
+    assert validate_stream_url("rtsp", "rtsp://admin:pass@192.168.1.5:554/ch0") is None
+    assert validate_stream_url("rtsp", "/etc/passwd") is not None
+    assert validate_stream_url("rtsp", "-f lavfi") is not None
+    assert "pass" not in redact_stream_credentials("rtsp://admin:pass@192.168.1.5:554/ch0")

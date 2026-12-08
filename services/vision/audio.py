@@ -80,17 +80,15 @@ class ThreeClapDetector:
         self._latest_rms_db = round(20.0 * math.log10(max(rms, 1e-6)), 1)
 
         threshold = max(self.cfg.min_rms, self._noise_floor * self.cfg.peak_to_floor_ratio)
-        baseline = min(self._prev_rms, self._noise_floor * 1.5)
+        # Compare against actual previous RMS (and noise floor) so steady loud sounds never look like sharp attacks
+        baseline = max(self._prev_rms, self._noise_floor)
         is_sharp_attack = rms > baseline * self.cfg.attack_ratio
 
         triggered = False
         max_target = max(self._valid_counts)
+        in_refractory = (now_sec - self._last_clap_ts) < self.cfg.min_gap_sec
 
-        if (
-            rms >= threshold
-            and is_sharp_attack
-            and (now_sec - self._last_clap_ts) >= self.cfg.min_gap_sec
-        ):
+        if rms >= threshold and is_sharp_attack and not in_refractory:
             self._last_clap_ts = now_sec
             if self._clap_times and (now_sec - self._clap_times[-1]) > self.cfg.max_gap_sec:
                 self._clap_times.clear()
@@ -103,8 +101,10 @@ class ThreeClapDetector:
                     triggered = self._fire_trigger(max_target, now_sec)
         else:
             triggered = self._check_settled_burst(now_sec)
-            alpha = 0.04 if rms > self._noise_floor else 0.08
-            self._noise_floor = (1.0 - alpha) * self._noise_floor + alpha * rms
+            # Freeze noise-floor adaptation during clap echo tails or above-threshold spikes
+            if not in_refractory and rms < threshold:
+                alpha = 0.04 if rms > self._noise_floor else 0.08
+                self._noise_floor = (1.0 - alpha) * self._noise_floor + alpha * rms
 
         self._prev_rms = rms
         return triggered
@@ -172,24 +172,58 @@ class AudioMonitorThread:
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
 
+    def _reap_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
     def stop(self) -> None:
         self._stop_event.set()
-        proc = self._proc
+        with self._lock:
+            proc = self._proc
         if proc and proc.poll() is None:
             try:
                 proc.terminate()
             except Exception:
                 pass
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
+            self._thread.join(timeout=2.5)
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        self._reap_proc(proc)
 
     def _loop(self) -> None:
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
-            self._last_error = "ffmpeg not found in PATH"
+            with self._lock:
+                self._last_error = "ffmpeg not found in PATH"
             return
 
-        self._running = True
+        with self._lock:
+            self._running = True
         chunk_bytes = self.detector.cfg.chunk_samples * 2  # 16-bit mono PCM
 
         while not self._stop_event.is_set():
@@ -199,6 +233,8 @@ class AudioMonitorThread:
                 "error",
                 "-rtsp_transport",
                 "tcp",
+                "-timeout",
+                "5000000",
                 "-allowed_media_types",
                 "audio",
                 "-fflags",
@@ -216,42 +252,47 @@ class AudioMonitorThread:
                 "s16le",
                 "-",
             ]
+            proc: subprocess.Popen[bytes] | None = None
             try:
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                 )
-                self._proc = proc
-                self._connected = True
-                self._last_error = None
+                with self._lock:
+                    self._proc = proc
+                    self._last_error = None
 
                 while not self._stop_event.is_set():
                     if proc.stdout is None:
                         break
                     raw = proc.stdout.read(chunk_bytes)
                     if not raw or len(raw) < chunk_bytes:
-                        self._connected = False
-                        self._last_error = "RTSP audio stream ended; reconnecting"
+                        with self._lock:
+                            self._connected = False
+                            self._last_error = "RTSP audio stream ended; reconnecting"
                         break
                     pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                     with self._lock:
+                        self._connected = True
+                        self._last_error = None
                         self.detector.process_pcm(pcm, time.monotonic())
             except Exception as exc:
-                self._connected = False
-                self._last_error = str(exc)
+                with self._lock:
+                    self._connected = False
+                    self._last_error = str(exc)
             finally:
-                if self._proc and self._proc.poll() is None:
-                    try:
-                        self._proc.terminate()
-                    except Exception:
-                        pass
-                self._proc = None
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+                self._reap_proc(proc)
 
             if not self._stop_event.is_set():
-                time.sleep(2.0)
+                self._stop_event.wait(2.0)
 
-        self._running = False
+        with self._lock:
+            self._running = False
+            self._connected = False
 
     def configure(self, valid_counts: list[int], listen_window_sec: float) -> dict[str, Any]:
         with self._lock:
@@ -263,6 +304,13 @@ class AudioMonitorThread:
         with self._lock:
             self.detector.trigger_manual_test(now, clap_count=clap_count)
         return self.status()
+
+    def inference_state(self) -> tuple[bool, int | None]:
+        now = time.monotonic()
+        with self._lock:
+            active = self.detector.is_inference_active(now)
+            count = self.detector.active_clap_count(now) if active else None
+            return active, count
 
     def is_inference_active(self) -> bool:
         with self._lock:
@@ -281,11 +329,14 @@ class AudioMonitorThread:
         now = time.monotonic()
         with self._lock:
             det_status = self.detector.status(now)
+            running = self._running
+            connected = self._connected
+            last_error = self._last_error
         return {
             "cameraId": self.camera_id,
             "enabled": self.enabled,
-            "running": self._running,
-            "connected": self._connected,
-            "lastError": self._last_error,
+            "running": running,
+            "connected": connected,
+            "lastError": last_error,
             **det_status,
         }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 import cv2
@@ -15,7 +16,7 @@ ARUCO_DICTS: dict[str, int] = {
 }
 
 
-@dataclass
+@dataclass(frozen=True)
 class BoardSpec:
     squares_x: int = 7
     squares_y: int = 5
@@ -24,7 +25,12 @@ class BoardSpec:
     dictionary: str = "DICT_4X4_50"
 
 
+@lru_cache(maxsize=16)
 def build_charuco(spec: BoardSpec) -> tuple[cv2.aruco.CharucoBoard, cv2.aruco.CharucoDetector]:
+    if spec.squares_x < 3 or spec.squares_y < 3 or spec.squares_x > 20 or spec.squares_y > 20:
+        raise ValueError("Board squaresX and squaresY must be between 3 and 20")
+    if spec.square_length_m <= 0 or spec.marker_length_m <= 0 or spec.marker_length_m >= spec.square_length_m:
+        raise ValueError("markerLengthM must be > 0 and strictly smaller than squareLengthM")
     dict_id = ARUCO_DICTS.get(spec.dictionary, cv2.aruco.DICT_4X4_50)
     aruco_dict = cv2.aruco.getPredefinedDictionary(dict_id)
     board = cv2.aruco.CharucoBoard(
@@ -72,6 +78,7 @@ def detect_charuco_corners(
     bgr: np.ndarray,
     spec: BoardSpec,
     draw_overlay: bool = True,
+    include_preview: bool = True,
 ) -> dict[str, Any]:
     board, detector = build_charuco(spec)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
@@ -165,10 +172,13 @@ def detect_charuco_corners(
             cv2.LINE_AA,
         )
 
-    preview_img = vis
-    if vis.shape[1] > 960:
-        h_v, w_v = vis.shape[:2]
-        preview_img = cv2.resize(vis, (960, int(round(h_v * 960.0 / w_v))), interpolation=cv2.INTER_AREA)
+    preview_b64: str | None = None
+    if include_preview:
+        preview_img = vis
+        if vis.shape[1] > 960:
+            h_v, w_v = vis.shape[:2]
+            preview_img = cv2.resize(vis, (960, int(round(h_v * 960.0 / w_v))), interpolation=cv2.INTER_AREA)
+        preview_b64 = encode_jpeg_b64(preview_img)
 
     return {
         "detected": corner_count >= 6,
@@ -180,8 +190,15 @@ def detect_charuco_corners(
         "imageWidth": int(gray.shape[1]),
         "imageHeight": int(gray.shape[0]),
         "coverageBbox": coverage_bbox,
-        "previewJpegB64": encode_jpeg_b64(preview_img),
+        "previewJpegB64": preview_b64,
     }
+
+
+def _has_non_collinear_corners(corner_ids: list[int], squares_x: int) -> bool:
+    cols_per_row = max(1, squares_x - 1)
+    rows = {int(cid) // cols_per_row for cid in corner_ids}
+    cols = {int(cid) % cols_per_row for cid in corner_ids}
+    return len(rows) >= 2 and len(cols) >= 2
 
 
 def calibrate_intrinsics(
@@ -195,6 +212,7 @@ def calibrate_intrinsics(
 
     board, _ = build_charuco(spec)
     all_chessboard_corners = board.getChessboardCorners()
+    max_cid = len(all_chessboard_corners)
 
     obj_points: list[np.ndarray] = []
     img_points: list[np.ndarray] = []
@@ -205,6 +223,10 @@ def calibrate_intrinsics(
         corner_ids = sample.get("cornerIds") or []
         if len(corners2d) < 6 or len(corners2d) != len(corner_ids):
             continue
+        if any(int(cid) < 0 or int(cid) >= max_cid for cid in corner_ids):
+            continue
+        if not _has_non_collinear_corners(corner_ids, spec.squares_x):
+            continue
         obj = np.array([all_chessboard_corners[int(cid)] for cid in corner_ids], dtype=np.float32)
         img = np.array(corners2d, dtype=np.float32).reshape(-1, 1, 2)
         obj_points.append(obj)
@@ -212,16 +234,19 @@ def calibrate_intrinsics(
         sample_indices.append(idx)
 
     if len(obj_points) < 3:
-        raise ValueError("Fewer than 3 samples had >= 6 ChArUco corners")
+        raise ValueError("Fewer than 3 samples had >= 6 non-collinear ChArUco corners matching this board")
 
-    rms, camera_matrix, dist_coeffs, rvecs, tvecs = cv2.calibrateCamera(
-        obj_points,
-        img_points,
-        (image_width, image_height),
-        None,
-        None,
-        flags=cv2.CALIB_FIX_K3,
-    )
+    try:
+        rms, camera_matrix, dist_coeffs, rvecs, tvecs = cv2.calibrateCamera(
+            obj_points,
+            img_points,
+            (image_width, image_height),
+            None,
+            None,
+            flags=cv2.CALIB_FIX_K3,
+        )
+    except cv2.error as exc:
+        raise ValueError(f"OpenCV camera calibration failed: {exc}") from exc
 
     per_sample_errors: list[dict[str, Any]] = []
     for i, orig_idx in enumerate(sample_indices):
@@ -251,37 +276,46 @@ def _solve_pnp_room_pose(
     camera_matrix: list[list[float]],
     dist_coeffs: list[float],
     room_dimensions: list[float],
+    board_center: np.ndarray | None = None,
+    board_normal: np.ndarray | None = None,
 ) -> dict[str, Any]:
     K = np.array(camera_matrix, dtype=np.float64)
     dist = np.array(dist_coeffs, dtype=np.float64)
 
     candidates: list[tuple[np.ndarray, np.ndarray]] = []
-    try:
-        retval, rvecs, tvecs, _ = cv2.solvePnPGeneric(
-            obj_pts, img_pts, K, dist, flags=cv2.SOLVEPNP_IPPE
-        )
-        if retval:
-            for rv, tv in zip(rvecs, tvecs):
-                # Refine each IPPE candidate with iterative Levenberg-Marquardt
-                ok_ref, rv_ref, tv_ref = cv2.solvePnP(
-                    obj_pts,
-                    img_pts,
-                    K,
-                    dist,
-                    rvec=rv.copy(),
-                    tvec=tv.copy(),
-                    useExtrinsicGuess=True,
-                    flags=cv2.SOLVEPNP_ITERATIVE,
-                )
-                candidates.append((rv_ref, tv_ref) if ok_ref else (rv, tv))
-    except cv2.error:
-        pass
+    for flag in (cv2.SOLVEPNP_IPPE, cv2.SOLVEPNP_SQPNP):
+        try:
+            retval, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+                obj_pts, img_pts, K, dist, flags=flag
+            )
+            if retval:
+                for rv, tv in zip(rvecs, tvecs):
+                    try:
+                        ok_ref, rv_ref, tv_ref = cv2.solvePnP(
+                            obj_pts,
+                            img_pts,
+                            K,
+                            dist,
+                            rvec=rv.copy(),
+                            tvec=tv.copy(),
+                            useExtrinsicGuess=True,
+                            flags=cv2.SOLVEPNP_ITERATIVE,
+                        )
+                        candidates.append((rv_ref, tv_ref) if ok_ref else (rv, tv))
+                    except cv2.error:
+                        candidates.append((rv, tv))
+        except cv2.error:
+            pass
 
-    ok, rvec_iter, tvec_iter = cv2.solvePnP(
-        obj_pts, img_pts, K, dist, flags=cv2.SOLVEPNP_ITERATIVE
-    )
-    if ok:
-        candidates.append((rvec_iter, tvec_iter))
+    if len(obj_pts) >= 6:
+        try:
+            ok, rvec_iter, tvec_iter = cv2.solvePnP(
+                obj_pts, img_pts, K, dist, flags=cv2.SOLVEPNP_ITERATIVE
+            )
+            if ok:
+                candidates.append((rvec_iter, tvec_iter))
+        except cv2.error:
+            pass
 
     if not candidates:
         raise RuntimeError("solvePnP failed to find a valid camera pose")
@@ -306,6 +340,10 @@ def _solve_pnp_room_pose(
             outside_penalty += 25.0
         if cam_pos[1] < -1.0 or cam_pos[1] > W + 1.0:
             outside_penalty += 25.0
+        # Penalize behind-the-wall mirror poses when board normal is known
+        if board_center is not None and board_normal is not None:
+            if float(np.dot(cam_pos - board_center, board_normal)) <= 0.0:
+                outside_penalty += 200.0
 
         scored.append((reproj + outside_penalty, R, tv.reshape(3), reproj, cam_pos))
 
@@ -352,9 +390,18 @@ def _solve_pnp_room_pose(
             & (pts_2d[:, 1] > -h_v * 0.5)
             & (pts_2d[:, 1] < h_v * 1.5)
         )
-        pts_2d = pts_2d[in_bounds]
-        if len(pts_2d) >= 2:
-            poly = np.round(pts_2d).astype(np.int32).reshape(-1, 1, 2)
+        # Draw each contiguous in-bounds run separately so edges never draw chords across the frame
+        run: list[np.ndarray] = []
+        for pt_xy, ok_pt in zip(pts_2d, in_bounds):
+            if ok_pt:
+                run.append(pt_xy)
+            else:
+                if len(run) >= 2:
+                    poly = np.round(np.array(run)).astype(np.int32).reshape(-1, 1, 2)
+                    cv2.polylines(vis, [poly], False, (56, 189, 248), 3, cv2.LINE_AA)
+                run = []
+        if len(run) >= 2:
+            poly = np.round(np.array(run)).astype(np.int32).reshape(-1, 1, 2)
             cv2.polylines(vis, [poly], False, (56, 189, 248), 3, cv2.LINE_AA)
 
     projected_pts, _ = cv2.projectPoints(obj_pts, rvec_best, t_vec.reshape(3, 1), K, dist)
@@ -419,16 +466,26 @@ def solve_extrinsics_from_board(
     up_dir_room: list[float],
     room_dimensions: list[float],
 ) -> dict[str, Any]:
-    det = detect_charuco_corners(bgr, spec, draw_overlay=False)
-    if det["cornerCount"] < 6:
-        raise ValueError(f"Only {det['cornerCount']} ChArUco corners detected; need at least 6")
+    det = detect_charuco_corners(bgr, spec, draw_overlay=False, include_preview=False)
+    if det["cornerCount"] < 6 or not _has_non_collinear_corners(det["cornerIds"], spec.squares_x):
+        raise ValueError(
+            f"Only {det['cornerCount']} usable ChArUco corners detected; need at least 6 non-collinear corners"
+        )
 
     board, _ = build_charuco(spec)
     chess_corners = board.getChessboardCorners()
 
     top_left = np.array(board_top_left_room, dtype=np.float64)
-    right_dir = np.array(right_dir_room, dtype=np.float64)
-    up_dir = np.array(up_dir_room, dtype=np.float64)
+    right_raw = np.array(right_dir_room, dtype=np.float64)
+    up_raw = np.array(up_dir_room, dtype=np.float64)
+    r_norm = float(np.linalg.norm(right_raw))
+    u_norm = float(np.linalg.norm(up_raw))
+    if r_norm < 1e-6 or u_norm < 1e-6:
+        raise ValueError("Board rightDirRoom and upDirRoom must be non-zero vectors")
+    right_dir = right_raw / r_norm
+    up_dir = up_raw / u_norm
+    if abs(float(np.dot(right_dir, up_dir))) > 0.05:
+        raise ValueError("Board rightDirRoom and upDirRoom must be orthogonal")
 
     obj_pts_room: list[np.ndarray] = []
     for cid in det["cornerIds"]:
@@ -438,4 +495,16 @@ def solve_extrinsics_from_board(
 
     obj_pts = np.array(obj_pts_room, dtype=np.float64)
     img_pts = np.array(det["corners2d"], dtype=np.float64).reshape(-1, 1, 2)
-    return _solve_pnp_room_pose(bgr, obj_pts, img_pts, camera_matrix, dist_coeffs, room_dimensions)
+    # Board normal pointing into room (facing viewer looking at right_dir x up_dir)
+    board_normal = np.cross(right_dir, up_dir)
+    board_center = np.mean(obj_pts, axis=0)
+    return _solve_pnp_room_pose(
+        bgr,
+        obj_pts,
+        img_pts,
+        camera_matrix,
+        dist_coeffs,
+        room_dimensions,
+        board_center=board_center,
+        board_normal=board_normal,
+    )

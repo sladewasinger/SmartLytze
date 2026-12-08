@@ -190,3 +190,23 @@ def test_calibrated_floor_anchor_preserves_facing_toward_camera():
     assert room_lms[16][1] < room_lms[14][1] < room_lms[12][1]
     # Head MUST be above ankles (+Z up)
     assert room_lms[0][2] > room_lms[27][2] + 1.0
+
+
+def test_steady_loud_sound_does_not_false_trigger_claps():
+    det = ThreeClapDetector(ClapConfig(sample_rate=16000, chunk_samples=320))
+    rng = np.random.default_rng(123)
+    t = 0.0
+    # Warm up quiet noise floor
+    for _ in range(25):
+        det.process_pcm(rng.normal(0.0, 0.008, size=320).astype(np.float32), t)
+        t += 0.02
+    # Sustained loud steady sound (e.g. TV/vacuum at RMS ~0.20) for 2 seconds:
+    # At most the initial onset could count as 1 transient, never 3 claps.
+    triggered = False
+    for _ in range(100):
+        loud = rng.normal(0.0, 0.20, size=320).astype(np.float32)
+        if det.process_pcm(loud, t):
+            triggered = True
+        t += 0.02
+    assert triggered is False
+    assert det.is_inference_active(t) is False

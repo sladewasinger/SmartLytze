@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -10,16 +11,39 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-# Minimize OpenCV/FFmpeg RTSP buffering latency and request video track only
+# Minimize OpenCV/FFmpeg RTSP buffering latency, add 5s socket timeout, and request video track only
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|allowed_media_types;video|fflags;nobuffer|flags;low_delay|max_delay;200000|reorder_queue_size;0",
+    "rtsp_transport;tcp|timeout;5000000|allowed_media_types;video|fflags;nobuffer|flags;low_delay|max_delay;200000|reorder_queue_size;0",
 )
 
 import cv2
 import numpy as np
 
 from charuco import BoardSpec, build_charuco
+
+_ALLOWED_STREAM_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://")
+_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+
+
+def redact_stream_credentials(text: str) -> str:
+    return _CRED_RE.sub(r"\1***@", text)
+
+
+def validate_stream_url(source_type: str, stream_url: str | None) -> str | None:
+    if source_type == "simulated":
+        return None
+    if not stream_url or not stream_url.strip():
+        return "Stream URL is empty"
+    url = stream_url.strip()
+    if source_type == "webcam":
+        if not url.isdigit():
+            return "Webcam source must be a non-negative device index (e.g. 0)"
+        return None
+    lower = url.lower()
+    if url.startswith("-") or not any(lower.startswith(s) for s in _ALLOWED_STREAM_SCHEMES):
+        return "Stream URL must start with rtsp://, rtsps://, http://, or https://"
+    return None
 
 
 @dataclass
@@ -38,7 +62,11 @@ class SimState:
 def look_at_room_to_camera(cam_pos: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Build OpenCV room-to-camera (R, t) where camera +Z looks at target and +Y points down."""
     forward = target - cam_pos
-    forward = forward / np.linalg.norm(forward)
+    fwd_norm = float(np.linalg.norm(forward))
+    if fwd_norm < 1e-6:
+        forward = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        forward = forward / fwd_norm
     world_up = np.array([0.0, 0.0, 1.0])
     right = np.cross(forward, world_up)
     if np.linalg.norm(right) < 1e-6:
@@ -68,7 +96,9 @@ def render_synthetic_frame(sim: SimState, width: int = 1280, height: int = 720) 
 
     if sim.mode == "charuco_intrinsics":
         board, _ = build_charuco(sim.board_spec)
-        board_img = board.generateImage((700, 500), marginSize=20, borderBits=1)
+        img_w = sim.board_spec.squares_x * 100
+        img_h = sim.board_spec.squares_y * 100
+        board_img = board.generateImage((img_w, img_h), marginSize=0, borderBits=1)
         board_bgr = cv2.cvtColor(board_img, cv2.COLOR_GRAY2BGR)
         idx = sim.sample_index % 12
         rng = np.random.default_rng(1000 + idx)
@@ -82,7 +112,6 @@ def render_synthetic_frame(sim: SimState, width: int = 1280, height: int = 720) 
         tz = float(rng.uniform(1.45, 2.35))
 
         rvec = np.array([pitch, yaw, roll], dtype=np.float64)
-        R, _ = cv2.Rodrigues(rvec)
         tvec = np.array([tx, ty, tz], dtype=np.float64)
 
         bw = sim.board_spec.squares_x * sim.board_spec.square_length_m
@@ -98,10 +127,10 @@ def render_synthetic_frame(sim: SimState, width: int = 1280, height: int = 720) 
         )
         proj, _ = cv2.projectPoints(board_corners_3d, rvec, tvec, K, np.zeros(5))
         dst_pts = proj.reshape(4, 2).astype(np.float32)
-        src_pts = np.array([[0, 0], [700, 0], [700, 500], [0, 500]], dtype=np.float32)
+        src_pts = np.array([[0, 0], [img_w, 0], [img_w, img_h], [0, img_h]], dtype=np.float32)
         M = cv2.getPerspectiveTransform(src_pts, dst_pts)
         warped = cv2.warpPerspective(board_bgr, M, (width, height), borderValue=(22, 26, 36))
-        mask = cv2.warpPerspective(np.full((500, 700), 255, dtype=np.uint8), M, (width, height))
+        mask = cv2.warpPerspective(np.full((img_h, img_w), 255, dtype=np.uint8), M, (width, height))
         img[mask > 0] = warped[mask > 0]
         cv2.putText(
             img,
@@ -116,7 +145,9 @@ def render_synthetic_frame(sim: SimState, width: int = 1280, height: int = 720) 
 
     if sim.mode == "charuco_extrinsics":
         board, _ = build_charuco(sim.board_spec)
-        board_img = board.generateImage((700, 500), marginSize=0, borderBits=1)
+        img_w = sim.board_spec.squares_x * 100
+        img_h = sim.board_spec.squares_y * 100
+        board_img = board.generateImage((img_w, img_h), marginSize=0, borderBits=1)
         board_bgr = cv2.cvtColor(board_img, cv2.COLOR_GRAY2BGR)
 
         bw = sim.board_spec.squares_x * sim.board_spec.square_length_m
@@ -147,16 +178,16 @@ def render_synthetic_frame(sim: SimState, width: int = 1280, height: int = 720) 
             if cam_room[a, 2] > 0.1 and cam_room[b, 2] > 0.1:
                 p1 = tuple(np.round(proj_room_2d[a]).astype(int))
                 p2 = tuple(np.round(proj_room_2d[b]).astype(int))
-                if abs(p1[0]) < 8000 and abs(p2[0]) < 8000:
+                if max(abs(p1[0]), abs(p1[1]), abs(p2[0]), abs(p2[1])) < 8000:
                     cv2.line(img, p1, p2, (55, 65, 81), 2, cv2.LINE_AA)
 
         corners_3d = np.array([tl, tr, br, bl], dtype=np.float64)
         proj_board, _ = cv2.projectPoints(corners_3d, rvec, tvec, K, dist)
         dst_pts = proj_board.reshape(4, 2).astype(np.float32)
-        src_pts = np.array([[0, 0], [700, 0], [700, 500], [0, 500]], dtype=np.float32)
+        src_pts = np.array([[0, 0], [img_w, 0], [img_w, img_h], [0, img_h]], dtype=np.float32)
         M = cv2.getPerspectiveTransform(src_pts, dst_pts)
         warped = cv2.warpPerspective(board_bgr, M, (width, height), borderValue=(22, 26, 36))
-        mask = cv2.warpPerspective(np.full((500, 700), 255, dtype=np.uint8), M, (width, height))
+        mask = cv2.warpPerspective(np.full((img_h, img_w), 255, dtype=np.uint8), M, (width, height))
         img[mask > 0] = warped[mask > 0]
         cv2.putText(
             img,
@@ -187,7 +218,7 @@ def render_synthetic_frame(sim: SimState, width: int = 1280, height: int = 720) 
         if cam_room[a, 2] > 0.1 and cam_room[b, 2] > 0.1:
             p1 = tuple(np.round(proj_room_2d[a]).astype(int))
             p2 = tuple(np.round(proj_room_2d[b]).astype(int))
-            if abs(p1[0]) < 8000 and abs(p2[0]) < 8000:
+            if max(abs(p1[0]), abs(p1[1]), abs(p2[0]), abs(p2[1])) < 8000:
                 cv2.line(img, p1, p2, (56, 78, 108), 2, cv2.LINE_AA)
 
     t_sec = time.monotonic()
@@ -229,41 +260,49 @@ class CameraStream:
 
     def _capture_loop(self) -> None:
         while not self._stop_event.is_set():
+            url_err = validate_stream_url(self.source_type, self.stream_url)
+            if url_err:
+                with self._lock:
+                    self._connected = False
+                    self._last_error = url_err
+                self._stop_event.wait(1.0)
+                continue
+
             src: Any = self.stream_url
             if self.source_type == "webcam":
                 try:
                     src = int(self.stream_url or "0")
                 except ValueError:
                     src = 0
-            if src is None or src == "":
-                self._connected = False
-                self._last_error = "No stream URL configured"
-                time.sleep(1.0)
-                continue
 
             cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG if self.source_type == "rtsp" else cv2.CAP_ANY)
             if self.source_type == "rtsp":
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
             if not cap.isOpened():
-                self._connected = False
-                self._last_error = "Unable to open video stream"
+                with self._lock:
+                    self._connected = False
+                    self._last_error = "Unable to open video stream"
                 cap.release()
-                time.sleep(2.0)
+                self._stop_event.wait(2.0)
                 continue
 
-            self._connected = True
-            self._last_error = None
+            with self._lock:
+                self._connected = True
+                self._last_error = None
             while not self._stop_event.is_set():
                 t_read = time.monotonic()
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    self._connected = False
-                    self._last_error = "Stream read failed; reconnecting"
+                    with self._lock:
+                        self._connected = False
+                        self._last_error = "Stream read failed; reconnecting"
                     break
                 if (time.monotonic() - t_read) > 4.0:
                     # Stalled TCP buffer; reconnect to drop accumulated lag
-                    self._last_error = "Stream stalled; reconnecting to clear lag"
+                    with self._lock:
+                        self._connected = False
+                        self._last_error = "Stream stalled; reconnecting to clear lag"
                     break
                 with self._lock:
                     self._latest_frame = frame
@@ -271,11 +310,34 @@ class CameraStream:
                     self._frame_seq += 1
                     self._connected = True
             cap.release()
-            time.sleep(1.0)
+            if not self._stop_event.is_set():
+                self._stop_event.wait(1.0)
+
+    def update_sim(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lock:
+            for k, v in kwargs.items():
+                if v is not None and hasattr(self.sim, k):
+                    setattr(self.sim, k, v)
+            return {"ok": True, "mode": self.sim.mode, "sampleIndex": self.sim.sample_index}
+
+    def sim_snapshot(self) -> SimState:
+        with self._lock:
+            return SimState(
+                mode=self.sim.mode,
+                sample_index=self.sim.sample_index,
+                room_dimensions=list(self.sim.room_dimensions),
+                board_spec=self.sim.board_spec,
+                board_top_left_room=list(self.sim.board_top_left_room),
+                right_dir_room=list(self.sim.right_dir_room),
+                up_dir_room=list(self.sim.up_dir_room),
+                sim_cam_pos=list(self.sim.sim_cam_pos),
+                sim_cam_target=list(self.sim.sim_cam_target),
+            )
 
     def get_frame(self) -> tuple[np.ndarray, float, int]:
         if self.source_type == "simulated":
-            frame = render_synthetic_frame(self.sim)
+            sim_snap = self.sim_snapshot()
+            frame = render_synthetic_frame(sim_snap)
             now_ms = time.monotonic() * 1000.0
             with self._lock:
                 self._frame_seq += 1
@@ -286,10 +348,10 @@ class CameraStream:
         with self._lock:
             if self._latest_frame is not None:
                 return self._latest_frame.copy(), self._latest_ts_ms, self._frame_seq
+            msg = self._last_error or "Connecting to camera stream..."
 
         # Placeholder waiting frame while RTSP connects
         blank = np.full((720, 1280, 3), (18, 22, 30), dtype=np.uint8)
-        msg = self._last_error or "Connecting to camera stream..."
         cv2.putText(blank, msg, (40, 360), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (248, 113, 113), 2)
         return blank, time.monotonic() * 1000.0, 0
 
@@ -298,12 +360,15 @@ class CameraStream:
         with self._lock:
             if self._latest_frame is not None:
                 h, w = self._latest_frame.shape[:2]
+            connected = self._connected
+            last_error = self._last_error
+            frame_seq = self._frame_seq
         return {
             "cameraId": self.camera_id,
             "sourceType": self.source_type,
-            "connected": self._connected,
-            "lastError": self._last_error,
-            "frameSeq": self._frame_seq,
+            "connected": connected,
+            "lastError": last_error,
+            "frameSeq": frame_seq,
             "width": w,
             "height": h,
         }
@@ -325,8 +390,10 @@ def probe_stream(source_type: str, stream_url: str | None) -> dict[str, Any]:
             "note": "Built-in simulator ready for room, ChArUco calibration, and pointing tests.",
         }
 
-    if not stream_url:
-        return {"reachable": False, "error": "Stream URL is empty"}
+    url_err = validate_stream_url(source_type, stream_url)
+    if url_err:
+        return {"reachable": False, "sourceType": source_type, "error": url_err}
+    assert stream_url is not None
 
     t0 = time.monotonic()
     ffprobe_bin = shutil.which("ffprobe")
@@ -357,11 +424,11 @@ def probe_stream(source_type: str, stream_url: str | None) -> dict[str, Any]:
                     elif s.get("codec_type") == "audio" and not audio_info:
                         audio_info = s
             else:
-                err_msg = (proc.stderr or "").strip().splitlines()[-1] if (proc.stderr or "").strip() else "ffprobe could not open RTSP stream"
+                raw_err = (proc.stderr or "").strip().splitlines()[-1] if (proc.stderr or "").strip() else "ffprobe could not open RTSP stream"
                 return {
                     "reachable": False,
                     "sourceType": source_type,
-                    "error": err_msg,
+                    "error": redact_stream_credentials(raw_err),
                     "latencyMs": round((time.monotonic() - t0) * 1000.0, 1),
                 }
         except subprocess.TimeoutExpired:
@@ -375,38 +442,52 @@ def probe_stream(source_type: str, stream_url: str | None) -> dict[str, Any]:
             return {
                 "reachable": False,
                 "sourceType": source_type,
-                "error": str(exc),
+                "error": redact_stream_credentials(str(exc)),
                 "latencyMs": round((time.monotonic() - t0) * 1000.0, 1),
             }
 
     if video_info:
         fps_str = str(video_info.get("r_frame_rate", "0/1"))
         fps = 0.0
-        if "/" in fps_str:
-            num, den = fps_str.split("/", 1)
-            if float(den) > 0:
-                fps = round(float(num) / float(den), 2)
+        try:
+            if "/" in fps_str:
+                num_s, den_s = fps_str.split("/", 1)
+                den = float(den_s)
+                if den > 0:
+                    fps = round(float(num_s) / den, 2)
+            else:
+                fps = round(float(fps_str), 2)
+        except ValueError:
+            fps = 0.0
+
+        sample_rate: int | None = None
+        if audio_info.get("sample_rate"):
+            try:
+                sample_rate = int(audio_info["sample_rate"])
+            except ValueError:
+                sample_rate = None
+
         return {
             "reachable": True,
             "sourceType": source_type,
-            "width": int(video_info.get("width", 0)),
-            "height": int(video_info.get("height", 0)),
+            "width": int(video_info.get("width", 0) or 0),
+            "height": int(video_info.get("height", 0) or 0),
             "fps": fps,
             "videoCodec": video_info.get("codec_name"),
             "hasAudio": bool(audio_info),
             "audioCodec": audio_info.get("codec_name"),
-            "audioSampleRate": int(audio_info["sample_rate"]) if audio_info.get("sample_rate") else None,
+            "audioSampleRate": sample_rate,
             "latencyMs": round((time.monotonic() - t0) * 1000.0, 1),
         }
 
-    # OpenCV fallback probe
+    # OpenCV fallback probe (primarily for webcams or environments without ffprobe)
     src: Any = stream_url
     if source_type == "webcam":
         try:
             src = int(stream_url)
         except ValueError:
             src = 0
-    cap = cv2.VideoCapture(src)
+    cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG if source_type == "rtsp" else cv2.CAP_ANY)
     ok = cap.isOpened()
     frame_ok, frame = cap.read() if ok else (False, None)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -435,15 +516,21 @@ def probe_stream(source_type: str, stream_url: str | None) -> dict[str, Any]:
 
 
 def probe_audio_level(stream_url: str | None) -> dict[str, Any]:
-    if not stream_url:
+    if not stream_url or validate_stream_url("rtsp", stream_url):
         return {"hasAudio": False, "rmsDb": None}
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return {"hasAudio": False, "rmsDb": None, "error": "ffmpeg not found"}
     cmd = [
         ffmpeg_bin,
+        "-loglevel",
+        "error",
         "-rtsp_transport",
         "tcp",
+        "-timeout",
+        "5000000",
+        "-allowed_media_types",
+        "audio",
         "-i",
         stream_url,
         "-t",
@@ -459,8 +546,9 @@ def probe_audio_level(stream_url: str | None) -> dict[str, Any]:
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=6)
-        if proc.returncode == 0 and len(proc.stdout) >= 32:
-            pcm = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        usable_len = len(proc.stdout) & ~1
+        if proc.returncode == 0 and usable_len >= 32:
+            pcm = np.frombuffer(proc.stdout[:usable_len], dtype=np.int16).astype(np.float32) / 32768.0
             rms = float(np.sqrt(np.mean(pcm * pcm)))
             rms_db = round(20.0 * math.log10(max(rms, 1e-6)), 1)
             return {"hasAudio": True, "rmsDb": rms_db}
