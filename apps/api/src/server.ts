@@ -1144,6 +1144,7 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
         clapGated,
         minElbowAngleDeg: room.minElbowAngleDeg,
         minForearmPitchDeg: room.minForearmPitchDeg,
+        minForearmLengthM: room.minForearmLengthM,
         minArmVisibility: room.minArmVisibility,
       });
       let res = await visionFetch('/telemetry/step', {
@@ -1170,6 +1171,7 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
         poseConfidence: number | null;
         localizationMethod: 'floor_anchor' | 'pnp_fallback' | 'center_fallback' | 'simulated' | 'none';
         pointingRay: { origin: [number, number, number]; direction: [number, number, number] } | null;
+        armDebug?: TelemetryFrame['armDebug'];
         activeClapCount?: number | null;
         frameSeq: number;
         timestampMonotonicMs: number;
@@ -1257,6 +1259,7 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
         localizationMethod: step.localizationMethod,
         pointingRay: step.pointingRay,
         candidateScores,
+        armDebug: step.armDebug,
         selectedEntityId,
         triggerStatus,
       };

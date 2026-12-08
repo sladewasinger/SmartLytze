@@ -400,9 +400,10 @@ export function App() {
       clapCount: 3,
       listenWindowSec: 5,
       clapAction: 'toggle',
-      minElbowAngleDeg: 55,
+      minElbowAngleDeg: 35,
       minForearmPitchDeg: -35,
-      minArmVisibility: 0.25,
+      minForearmLengthM: 0.06,
+      minArmVisibility: 0.2,
       dwellFrames: 4,
       dryRun: true,
     };

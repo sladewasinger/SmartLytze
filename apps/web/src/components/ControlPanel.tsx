@@ -277,13 +277,13 @@ export function ControlPanel({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
             <div className="muted">
               Uses your <b>forearm direction</b> (elbow → wrist) regardless of upper-arm position.
-              Lower angles allow a more relaxed bend; fewer hold frames toggle faster.
+              Set <b>Min Elbow Angle</b> to <code>0</code> to ignore upper-arm bend completely.
             </div>
             <div className="grid-2">
               <label className="field">
-                Min Elbow Angle (°)
+                Min Elbow Angle (° • 0 = off)
                 <NumberInput
-                  min={20}
+                  min={0}
                   max={170}
                   decimals={0}
                   value={room.minElbowAngleDeg}
@@ -301,11 +301,21 @@ export function ControlPanel({
                 />
               </label>
             </div>
-            <div className="grid-2">
+            <div className="grid-3">
               <label className="field">
-                Arm Confidence (0.1–0.8)
+                Min Forearm Len (m)
                 <NumberInput
-                  min={0.1}
+                  min={0.01}
+                  max={0.3}
+                  decimals={3}
+                  value={room.minForearmLengthM}
+                  onChange={(val) => onUpdateRoom({ minForearmLengthM: val })}
+                />
+              </label>
+              <label className="field">
+                Arm Conf (0.05–0.8)
+                <NumberInput
+                  min={0.05}
                   max={0.8}
                   decimals={2}
                   value={room.minArmVisibility}
@@ -313,7 +323,7 @@ export function ControlPanel({
                 />
               </label>
               <label className="field">
-                Hold Frames (~0.1s each)
+                Hold Frames
                 <NumberInput
                   integer
                   min={1}
@@ -323,6 +333,26 @@ export function ControlPanel({
                 />
               </label>
             </div>
+
+            {liveTelemetry?.armDebug && liveTelemetry.armDebug.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {liveTelemetry.armDebug.map((a) => (
+                  <div
+                    key={a.arm}
+                    className={`pill ${a.accepted ? 'ok' : ''}`}
+                    style={{ borderRadius: 8, padding: '6px 8px', justifyContent: 'space-between', width: '100%' }}
+                  >
+                    <span className="mono">
+                      <b>{a.arm.toUpperCase()}</b>: elbow {a.elbowAngleDeg}° • pitch {a.forearmPitchDeg}° • len {a.forearmLengthM}m • vis {a.visibility}
+                    </span>
+                    <span className="mono" style={{ opacity: 0.9 }}>
+                      {a.accepted ? 'ACTIVE' : a.reason}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="row" style={{ justifyContent: 'space-between' }}>
               <span className="muted">
                 Pitch: −90° = straight down, 0° = level, +45° = angled up.
@@ -333,9 +363,10 @@ export function ControlPanel({
                 style={{ padding: '4px 9px', fontSize: 12 }}
                 onClick={() =>
                   onUpdateRoom({
-                    minElbowAngleDeg: 55,
+                    minElbowAngleDeg: 35,
                     minForearmPitchDeg: -35,
-                    minArmVisibility: 0.25,
+                    minForearmLengthM: 0.06,
+                    minArmVisibility: 0.2,
                     dwellFrames: 4,
                   })
                 }

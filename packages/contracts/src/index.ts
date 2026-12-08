@@ -64,9 +64,10 @@ export const RoomConfigSchema = z.object({
   clapCount: z.number().int().min(2).max(5).default(3),
   listenWindowSec: z.number().min(2).max(15).default(5),
   clapAction: LightActionModeSchema.default('toggle'),
-  minElbowAngleDeg: z.number().min(20).max(170).default(55),
+  minElbowAngleDeg: z.number().min(0).max(170).default(35),
   minForearmPitchDeg: z.number().min(-75).max(45).default(-35),
-  minArmVisibility: z.number().min(0.1).max(0.8).default(0.25),
+  minForearmLengthM: z.number().min(0.01).max(0.3).default(0.06),
+  minArmVisibility: z.number().min(0.05).max(0.8).default(0.2),
   dwellFrames: z.number().int().min(1).max(12).default(4),
   dryRun: z.boolean().default(true),
 });
@@ -162,6 +163,17 @@ export const PointingCandidateScoreSchema = z.object({
 });
 export type PointingCandidateScore = z.infer<typeof PointingCandidateScoreSchema>;
 
+export const ArmDiagnosticSchema = z.object({
+  arm: z.enum(['left', 'right']),
+  elbowAngleDeg: z.number(),
+  forearmPitchDeg: z.number(),
+  forearmLengthM: z.number(),
+  visibility: z.number(),
+  accepted: z.boolean(),
+  reason: z.string(),
+});
+export type ArmDiagnostic = z.infer<typeof ArmDiagnosticSchema>;
+
 export const TelemetryFrameSchema = z.object({
   sessionId: z.string(),
   roomId: z.string(),
@@ -191,6 +203,7 @@ export const TelemetryFrameSchema = z.object({
     })
     .nullable(),
   candidateScores: z.array(PointingCandidateScoreSchema),
+  armDebug: z.array(ArmDiagnosticSchema).optional(),
   selectedEntityId: z.string().nullable(),
   triggerStatus: z.enum([
     'idle',

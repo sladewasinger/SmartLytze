@@ -399,36 +399,42 @@ def _is_plausible_human_pose(
     return True
 
 
-def select_pointing_arm(
+def evaluate_pointing_arms(
     room_landmarks: list[list[float]],
     image_landmarks: list[list[float]] | None = None,
-    min_elbow_angle_deg: float = 55.0,
+    min_elbow_angle_deg: float = 35.0,
     min_forearm_pitch_deg: float = -35.0,
-    min_visibility: float = 0.25,
-) -> dict[str, Any] | None:
+    min_visibility: float = 0.20,
+    min_forearm_length_m: float = 0.06,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """
     Evaluate both left (11,13,15) and right (12,14,16) arms using the forearm's own
     pointing direction (elbow -> wrist), independent of upper-arm posture.
-    Arms hanging straight down at rest (forearm pitch < min_forearm_pitch_deg) are rejected.
+    Setting min_elbow_angle_deg = 0 disables the upper-arm/elbow angle check completely.
+    Returns (best_candidate_or_None, per_arm_diagnostics).
     """
     arms = [
         ("left", 11, 13, 15),
         ("right", 12, 14, 16),
     ]
     best: dict[str, Any] | None = None
+    diagnostics: list[dict[str, Any]] = []
 
     for arm_name, sh_idx, el_idx, wr_idx in arms:
         if max(sh_idx, el_idx, wr_idx) >= len(room_landmarks):
             continue
 
         avg_vis = 1.0
+        min_arm_vis = 1.0
+        vis_ok = True
         if image_landmarks is not None and max(sh_idx, el_idx, wr_idx) < len(image_landmarks):
             vis_sh = float(image_landmarks[sh_idx][2])
             vis_el = float(image_landmarks[el_idx][2])
             vis_wr = float(image_landmarks[wr_idx][2])
-            if min(vis_el, vis_wr) < min_visibility or vis_sh < min(0.35, min_visibility):
-                continue
+            min_arm_vis = min(vis_el, vis_wr)
             avg_vis = (vis_sh + vis_el + vis_wr) / 3.0
+            if min_arm_vis < min_visibility or (min_elbow_angle_deg > 0 and vis_sh < min(0.30, min_visibility)):
+                vis_ok = False
 
         sh = np.array(room_landmarks[sh_idx], dtype=np.float64)
         el = np.array(room_landmarks[el_idx], dtype=np.float64)
@@ -440,26 +446,52 @@ def select_pointing_arm(
         len_upper = float(np.linalg.norm(upper))
         len_forearm = float(np.linalg.norm(forearm))
 
-        if len_upper < 0.08 or len_forearm < 0.10:
-            continue
+        if len_upper > 1e-4 and len_forearm > 1e-4:
+            cos_elbow = float(np.clip(np.dot(upper / len_upper, forearm / len_forearm), -1.0, 1.0))
+            elbow_angle_deg = float(np.degrees(np.arccos(cos_elbow)))
+        else:
+            elbow_angle_deg = 0.0
 
-        # Elbow interior angle: 180 deg = straight arm, 90 deg = right-angle casual forearm point
-        cos_elbow = float(np.clip(np.dot(upper / len_upper, forearm / len_forearm), -1.0, 1.0))
-        elbow_angle_deg = float(np.degrees(np.arccos(cos_elbow)))
-        if elbow_angle_deg < min_elbow_angle_deg:
-            continue
+        if len_forearm > 1e-4:
+            forearm_dir = forearm / len_forearm
+            forearm_pitch_deg = float(math.degrees(math.asin(float(np.clip(forearm_dir[2], -1.0, 1.0)))))
+        else:
+            forearm_dir = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            forearm_pitch_deg = -90.0
 
-        forearm_dir = forearm / len_forearm
-        forearm_pitch_deg = float(math.degrees(math.asin(float(np.clip(forearm_dir[2], -1.0, 1.0)))))
+        reason = "ok"
+        if not vis_ok:
+            reason = f"vis {min_arm_vis:.2f} < {min_visibility:.2f}"
+        elif len_forearm < min_forearm_length_m:
+            reason = f"len {len_forearm:.2f}m < {min_forearm_length_m:.2f}m"
+        elif min_elbow_angle_deg > 0 and len_upper < 0.05:
+            reason = "upper arm too short"
+        elif min_elbow_angle_deg > 0 and elbow_angle_deg < min_elbow_angle_deg:
+            reason = f"elbow {elbow_angle_deg:.0f} deg < {min_elbow_angle_deg:.0f} deg"
+        elif forearm_pitch_deg < min_forearm_pitch_deg:
+            reason = f"pitch {forearm_pitch_deg:.0f} deg < {min_forearm_pitch_deg:.0f} deg"
 
-        # Reject arms whose forearm is hanging downward at rest
-        if forearm_pitch_deg < min_forearm_pitch_deg:
+        accepted = reason == "ok"
+        diagnostics.append({
+            "arm": arm_name,
+            "elbowAngleDeg": round(elbow_angle_deg, 1),
+            "forearmPitchDeg": round(forearm_pitch_deg, 1),
+            "forearmLengthM": round(len_forearm, 3),
+            "visibility": round(min_arm_vis, 2),
+            "accepted": accepted,
+            "reason": reason,
+        })
+
+        if not accepted:
             continue
 
         # Score prefers straighter/more-deliberate arm when both arms happen to be raised
         denom = max(180.0 - min_elbow_angle_deg, 1.0)
-        extension_score = (elbow_angle_deg - min_elbow_angle_deg) / denom
-        elevation_score = max(0.0, (forearm_pitch_deg - min_forearm_pitch_deg) / max(90.0 - min_forearm_pitch_deg, 1.0))
+        extension_score = (elbow_angle_deg - min_elbow_angle_deg) / denom if min_elbow_angle_deg > 0 else (elbow_angle_deg / 180.0)
+        elevation_score = max(
+            0.0,
+            (forearm_pitch_deg - min_forearm_pitch_deg) / max(90.0 - min_forearm_pitch_deg, 1.0),
+        )
         score = extension_score * 1.4 + elevation_score * 1.2 + avg_vis * 0.5
 
         candidate = {
@@ -468,11 +500,31 @@ def select_pointing_arm(
             "direction": [round(float(v), 5) for v in forearm_dir],
             "elbowAngleDeg": round(elbow_angle_deg, 1),
             "forearmPitchDeg": round(forearm_pitch_deg, 1),
+            "forearmLengthM": round(len_forearm, 3),
             "score": round(score, 4),
         }
         if best is None or candidate["score"] > best["score"]:
             best = candidate
 
+    return best, diagnostics
+
+
+def select_pointing_arm(
+    room_landmarks: list[list[float]],
+    image_landmarks: list[list[float]] | None = None,
+    min_elbow_angle_deg: float = 35.0,
+    min_forearm_pitch_deg: float = -35.0,
+    min_visibility: float = 0.20,
+    min_forearm_length_m: float = 0.06,
+) -> dict[str, Any] | None:
+    best, _ = evaluate_pointing_arms(
+        room_landmarks,
+        image_landmarks=image_landmarks,
+        min_elbow_angle_deg=min_elbow_angle_deg,
+        min_forearm_pitch_deg=min_forearm_pitch_deg,
+        min_visibility=min_visibility,
+        min_forearm_length_m=min_forearm_length_m,
+    )
     return best
 
 

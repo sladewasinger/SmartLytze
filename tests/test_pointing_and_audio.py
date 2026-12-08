@@ -252,3 +252,27 @@ def test_casual_forearm_point_with_relaxed_upper_arm_works():
     assert res["arm"] == "right"
     assert res["direction"][1] > 0.95
     assert abs(res["elbowAngleDeg"] - 85.6) < 2.0
+
+
+def test_zero_elbow_threshold_and_short_forearm_cross_body_with_diagnostics():
+    from pose import evaluate_pointing_arms
+
+    pts, vis = _base_skeleton()
+    # Sharp fold across chest (~25 deg elbow, foreshortened 0.07m forearm)
+    pts[12] = [2.18, 2.00, 1.42]
+    pts[14] = [2.18, 2.24, 1.38]
+    pts[16] = [2.14, 2.18, 1.39]
+    best, diag = evaluate_pointing_arms(
+        pts,
+        vis,
+        min_elbow_angle_deg=0.0,
+        min_forearm_pitch_deg=-35.0,
+        min_visibility=0.20,
+        min_forearm_length_m=0.05,
+    )
+    assert best is not None
+    assert best["arm"] == "right"
+    assert len(diag) == 2
+    right_diag = next(d for d in diag if d["arm"] == "right")
+    assert right_diag["accepted"] is True
+    assert right_diag["forearmLengthM"] >= 0.05
