@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Hand, Mic, Pause, Play, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, Hand, Mic, Pause, Play, RotateCcw, ShieldAlert } from 'lucide-react';
 import type { LightActionMode, RoomConfig, TelemetryFrame } from '@smartlytze/contracts';
+import { NumberInput } from './NumberInput';
 
 interface HaEvent {
   id: number;
@@ -270,6 +271,80 @@ export function ControlPanel({
         <div className="muted">
           You can override the clap count or action for any individual light in the <b>Room &amp; Lights</b> tab.
         </div>
+
+        <details>
+          <summary className="details-summary">Pointing Pose &amp; Forearm Sensitivity</summary>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+            <div className="muted">
+              Uses your <b>forearm direction</b> (elbow → wrist) regardless of upper-arm position.
+              Lower angles allow a more relaxed bend; fewer hold frames toggle faster.
+            </div>
+            <div className="grid-2">
+              <label className="field">
+                Min Elbow Angle (°)
+                <NumberInput
+                  min={20}
+                  max={170}
+                  decimals={0}
+                  value={room.minElbowAngleDeg}
+                  onChange={(val) => onUpdateRoom({ minElbowAngleDeg: val })}
+                />
+              </label>
+              <label className="field">
+                Min Forearm Pitch (°)
+                <NumberInput
+                  min={-75}
+                  max={45}
+                  decimals={0}
+                  value={room.minForearmPitchDeg}
+                  onChange={(val) => onUpdateRoom({ minForearmPitchDeg: val })}
+                />
+              </label>
+            </div>
+            <div className="grid-2">
+              <label className="field">
+                Arm Confidence (0.1–0.8)
+                <NumberInput
+                  min={0.1}
+                  max={0.8}
+                  decimals={2}
+                  value={room.minArmVisibility}
+                  onChange={(val) => onUpdateRoom({ minArmVisibility: val })}
+                />
+              </label>
+              <label className="field">
+                Hold Frames (~0.1s each)
+                <NumberInput
+                  integer
+                  min={1}
+                  max={12}
+                  value={room.dwellFrames}
+                  onChange={(val) => onUpdateRoom({ dwellFrames: val })}
+                />
+              </label>
+            </div>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <span className="muted">
+                Pitch: −90° = straight down, 0° = level, +45° = angled up.
+              </span>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '4px 9px', fontSize: 12 }}
+                onClick={() =>
+                  onUpdateRoom({
+                    minElbowAngleDeg: 55,
+                    minForearmPitchDeg: -35,
+                    minArmVisibility: 0.25,
+                    dwellFrames: 4,
+                  })
+                }
+              >
+                <RotateCcw size={12} /> Defaults
+              </button>
+            </div>
+          </div>
+        </details>
       </div>
 
       <div className="card">

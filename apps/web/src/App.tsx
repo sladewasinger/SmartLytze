@@ -400,6 +400,10 @@ export function App() {
       clapCount: 3,
       listenWindowSec: 5,
       clapAction: 'toggle',
+      minElbowAngleDeg: 55,
+      minForearmPitchDeg: -35,
+      minArmVisibility: 0.25,
+      dwellFrames: 4,
       dryRun: true,
     };
     const ok = await saveRoomNow(newRoom);

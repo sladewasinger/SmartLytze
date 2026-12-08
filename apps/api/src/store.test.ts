@@ -21,6 +21,10 @@ test('AppStore saves room atomically, increments version, and keeps secrets serv
     clapCount: 3,
     listenWindowSec: 5,
     clapAction: 'toggle',
+    minElbowAngleDeg: 55,
+    minForearmPitchDeg: -35,
+    minArmVisibility: 0.25,
+    dwellFrames: 4,
     dryRun: true,
     cameras: [
       {

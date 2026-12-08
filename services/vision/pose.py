@@ -402,14 +402,14 @@ def _is_plausible_human_pose(
 def select_pointing_arm(
     room_landmarks: list[list[float]],
     image_landmarks: list[list[float]] | None = None,
-    min_elbow_angle_deg: float = 110.0,
+    min_elbow_angle_deg: float = 55.0,
+    min_forearm_pitch_deg: float = -35.0,
     min_visibility: float = 0.25,
 ) -> dict[str, Any] | None:
     """
-    Evaluate both left (11,13,15) and right (12,14,16) arms and select the most clearly
-    extended, raised pointing arm—including cross-body pointing where the elbow bends
-    slightly more (~110-128 deg) and wrist visibility drops against the torso.
-    Resting arms hanging at the user's side are rejected.
+    Evaluate both left (11,13,15) and right (12,14,16) arms using the forearm's own
+    pointing direction (elbow -> wrist), independent of upper-arm posture.
+    Arms hanging straight down at rest (forearm pitch < min_forearm_pitch_deg) are rejected.
     """
     arms = [
         ("left", 11, 13, 15),
@@ -426,8 +426,7 @@ def select_pointing_arm(
             vis_sh = float(image_landmarks[sh_idx][2])
             vis_el = float(image_landmarks[el_idx][2])
             vis_wr = float(image_landmarks[wr_idx][2])
-            # Shoulder should be clear (>= 0.35), while cross-body elbow/wrist can dip to 0.25
-            if vis_sh < max(0.35, min_visibility) or min(vis_el, vis_wr) < min_visibility:
+            if min(vis_el, vis_wr) < min_visibility or vis_sh < min(0.35, min_visibility):
                 continue
             avg_vis = (vis_sh + vis_el + vis_wr) / 3.0
 
@@ -437,46 +436,38 @@ def select_pointing_arm(
 
         upper = sh - el
         forearm = wr - el
-        sh_to_wr = wr - sh
 
         len_upper = float(np.linalg.norm(upper))
         len_forearm = float(np.linalg.norm(forearm))
-        len_reach = float(np.linalg.norm(sh_to_wr))
 
-        if len_upper < 0.10 or len_forearm < 0.10 or len_reach < 0.24:
+        if len_upper < 0.08 or len_forearm < 0.10:
             continue
 
-        # Elbow interior angle: 180 deg = straight arm, < 90 deg = sharply bent
+        # Elbow interior angle: 180 deg = straight arm, 90 deg = right-angle casual forearm point
         cos_elbow = float(np.clip(np.dot(upper / len_upper, forearm / len_forearm), -1.0, 1.0))
         elbow_angle_deg = float(np.degrees(np.arccos(cos_elbow)))
         if elbow_angle_deg < min_elbow_angle_deg:
             continue
 
         forearm_dir = forearm / len_forearm
-        reach_dir = sh_to_wr / len_reach
+        forearm_pitch_deg = float(math.degrees(math.asin(float(np.clip(forearm_dir[2], -1.0, 1.0)))))
 
-        # Reject arms hanging downward / resting by the side
-        if forearm_dir[2] < -0.50 or reach_dir[2] < -0.55:
+        # Reject arms whose forearm is hanging downward at rest
+        if forearm_pitch_deg < min_forearm_pitch_deg:
             continue
 
-        # Blend shoulder->wrist slightly when elbow is moderately bent (typical of cross-body pointing)
-        if elbow_angle_deg < 140.0:
-            blended = forearm_dir * 0.70 + reach_dir * 0.30
-            b_norm = float(np.linalg.norm(blended))
-            aim_dir = blended / b_norm if b_norm > 1e-6 else forearm_dir
-        else:
-            aim_dir = forearm_dir
-
-        # Higher score for straighter arm, higher elevation, and higher visibility
-        extension_score = (elbow_angle_deg - min_elbow_angle_deg) / (180.0 - min_elbow_angle_deg)
-        elevation_score = max(0.0, float(reach_dir[2]) + 0.55)
-        score = extension_score * 1.4 + elevation_score * 1.3 + avg_vis * 0.5
+        # Score prefers straighter/more-deliberate arm when both arms happen to be raised
+        denom = max(180.0 - min_elbow_angle_deg, 1.0)
+        extension_score = (elbow_angle_deg - min_elbow_angle_deg) / denom
+        elevation_score = max(0.0, (forearm_pitch_deg - min_forearm_pitch_deg) / max(90.0 - min_forearm_pitch_deg, 1.0))
+        score = extension_score * 1.4 + elevation_score * 1.2 + avg_vis * 0.5
 
         candidate = {
             "arm": arm_name,
             "origin": [round(float(v), 4) for v in wr],
-            "direction": [round(float(v), 5) for v in aim_dir],
+            "direction": [round(float(v), 5) for v in forearm_dir],
             "elbowAngleDeg": round(elbow_angle_deg, 1),
+            "forearmPitchDeg": round(forearm_pitch_deg, 1),
             "score": round(score, 4),
         }
         if best is None or candidate["score"] > best["score"]:

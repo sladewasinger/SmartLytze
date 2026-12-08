@@ -1142,6 +1142,9 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
         calibration: cal,
         inferenceEnabled,
         clapGated,
+        minElbowAngleDeg: room.minElbowAngleDeg,
+        minForearmPitchDeg: room.minForearmPitchDeg,
+        minArmVisibility: room.minArmVisibility,
       });
       let res = await visionFetch('/telemetry/step', {
         method: 'POST',
@@ -1207,7 +1210,12 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
         const actionMode = targetLight?.actionOverride ?? room.clapAction;
         const clapCountMatches = !clapGated || step.activeClapCount === requiredClaps;
 
-        if (selectedEntityId && clapCountMatches && stableFrames >= 4 && nowMs - prevGlobalToggle > 4000) {
+        if (
+          selectedEntityId &&
+          clapCountMatches &&
+          stableFrames >= room.dwellFrames &&
+          nowMs - prevGlobalToggle > 4000
+        ) {
           globalLastToggleAt.set(cooldownKey, nowMs);
           stableFrames = 0;
           // Consume clap window BEFORE awaiting HA so concurrent ticks/tabs cannot double-fire on one clap burst

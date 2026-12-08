@@ -239,3 +239,16 @@ def test_cross_body_pointing_arm_is_accepted_while_bent_resting_arm_is_rejected(
     assert 110.0 <= res["elbowAngleDeg"] <= 135.0
     # Aim direction should point strongly left (-X)
     assert res["direction"][0] < -0.6
+
+
+def test_casual_forearm_point_with_relaxed_upper_arm_works():
+    pts, vis = _base_skeleton()
+    # Upper arm hangs straight down by ribs, elbow bent ~90 deg, forearm points horizontally forward (+Y)
+    pts[12] = [2.18, 2.00, 1.42]  # R shoulder
+    pts[14] = [2.18, 2.00, 1.14]  # R elbow straight below shoulder
+    pts[16] = [2.18, 2.26, 1.16]  # R wrist pointing forward (+Y), slightly above horizontal
+    res = select_pointing_arm(pts, vis)
+    assert res is not None
+    assert res["arm"] == "right"
+    assert res["direction"][1] > 0.95
+    assert abs(res["elbowAngleDeg"] - 85.6) < 2.0

@@ -50,6 +50,7 @@ shutdown_event = threading.Event()
 streams: dict[str, CameraStream] = {}
 audio_monitors: dict[str, AudioMonitorThread] = {}
 audio_configs: dict[str, tuple[list[int], float]] = {}
+pointing_configs: dict[str, tuple[float, float, float]] = {}
 pose_estimator = PoseEstimator(MODEL_DIR)
 pose_filter = TemporalPoseFilter()
 
@@ -163,6 +164,9 @@ class TelemetryStepRequest(BaseModel):
     calibration: dict[str, Any] | None = None
     inferenceEnabled: bool = True
     clapGated: bool = False
+    minElbowAngleDeg: float = Field(default=55.0, ge=20.0, le=170.0)
+    minForearmPitchDeg: float = Field(default=-35.0, ge=-75.0, le=45.0)
+    minArmVisibility: float = Field(default=0.25, ge=0.1, le=0.8)
 
 
 @app.get("/health")
@@ -380,7 +384,15 @@ def _render_overlay_frame(
         elif seq > 0:
             det_pose = pose_estimator.detect_image(frame, camera_id=cam.camera_id, frame_seq=seq)
             if det_pose:
-                pt = select_pointing_arm(det_pose["hipRelativeLandmarks"], det_pose["imageLandmarks"])
+                with registry_lock:
+                    min_el, min_pitch, min_vis = pointing_configs.get(cam.camera_id, (55.0, -35.0, 0.25))
+                pt = select_pointing_arm(
+                    det_pose["hipRelativeLandmarks"],
+                    det_pose["imageLandmarks"],
+                    min_elbow_angle_deg=min_el,
+                    min_forearm_pitch_deg=min_pitch,
+                    min_visibility=min_vis,
+                )
                 arm_label = (
                     f" | POINTING: {pt['arm'].upper()} ({pt['elbowAngleDeg']} deg)"
                     if pt
@@ -700,7 +712,20 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
         room_lms = (np.array(det["hipRelativeLandmarks"], dtype=np.float64) + offset).tolist()
         method = "center_fallback"
 
-    pointing = select_pointing_arm(room_lms, det["imageLandmarks"])
+    with registry_lock:
+        pointing_configs[cam.camera_id] = (
+            req.minElbowAngleDeg,
+            req.minForearmPitchDeg,
+            req.minArmVisibility,
+        )
+
+    pointing = select_pointing_arm(
+        room_lms,
+        det["imageLandmarks"],
+        min_elbow_angle_deg=req.minElbowAngleDeg,
+        min_forearm_pitch_deg=req.minForearmPitchDeg,
+        min_visibility=req.minArmVisibility,
+    )
     smoothed_lms, smoothed_pointing = pose_filter.smooth(
         cam.camera_id, room_lms, pointing, time.monotonic()
     )

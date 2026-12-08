@@ -64,6 +64,10 @@ export const RoomConfigSchema = z.object({
   clapCount: z.number().int().min(2).max(5).default(3),
   listenWindowSec: z.number().min(2).max(15).default(5),
   clapAction: LightActionModeSchema.default('toggle'),
+  minElbowAngleDeg: z.number().min(20).max(170).default(55),
+  minForearmPitchDeg: z.number().min(-75).max(45).default(-35),
+  minArmVisibility: z.number().min(0.1).max(0.8).default(0.25),
+  dwellFrames: z.number().int().min(1).max(12).default(4),
   dryRun: z.boolean().default(true),
 });
 export type RoomConfig = z.infer<typeof RoomConfigSchema>;
