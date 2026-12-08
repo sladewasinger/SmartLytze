@@ -174,7 +174,7 @@ export function ControlPanel({
 
         <div className="muted">
           {clapGated
-            ? `Stays idle until you clap ${room.clapCount} times, then listens for ${room.listenWindowSec}s and stops after one light responds.`
+            ? `Stays idle until you clap ${room.clapCount} times, then tracks your aim for ${room.listenWindowSec}s and stops after one light responds.`
             : 'Tracks your pointing continuously without clapping—great for checking aim while setting up.'}
         </div>
 
@@ -204,7 +204,7 @@ export function ControlPanel({
               <Mic size={14} />
               <span>
                 {audioStatus?.inferenceActive
-                  ? `Listening (${audioStatus.activeRemainingSec}s left${audioStatus.activeClapCount ? ` • ${audioStatus.activeClapCount} claps` : ''})`
+                  ? `Aiming (${audioStatus.activeRemainingSec}s left${audioStatus.activeClapCount ? ` • ${audioStatus.activeClapCount} claps` : ''})`
                   : audioStatus?.connected
                     ? `Waiting for ${room.clapCount} claps (${audioStatus.pendingClaps}/${room.clapCount})`
                     : `${activeCam.name} mic idle`}
@@ -243,7 +243,7 @@ export function ControlPanel({
             </select>
           </label>
           <label className="field">
-            Listen Window
+            Aim Window
             <select
               value={room.listenWindowSec}
               onChange={(e) => onUpdateRoom({ listenWindowSec: Number(e.target.value) })}
