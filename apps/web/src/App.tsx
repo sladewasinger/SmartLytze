@@ -261,6 +261,10 @@ export function App() {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (closed) {
+          ws.close(1000);
+          return;
+        }
         retryMs = 1000;
         setApiOnline(true);
         ws.send(
@@ -278,7 +282,9 @@ export function App() {
         }
       };
       ws.onerror = () => {
-        ws.close();
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        }
       };
       ws.onclose = () => {
         if (wsRef.current === ws) wsRef.current = null;
@@ -289,13 +295,30 @@ export function App() {
       };
     };
 
-    connect();
-    return () => {
+    // Defer by one tick so React StrictMode's double-mount doesn't abort an in-flight WS handshake
+    reconnectTimer = window.setTimeout(connect, 0);
+
+    const onPageHide = () => {
       closed = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.close(1000);
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+
+    return () => {
+      closed = true;
+      window.removeEventListener('pagehide', onPageHide);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(1000);
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.onopen = () => ws.close(1000);
+        }
       }
     };
   }, [activeRoomId, effectiveCamId]);
