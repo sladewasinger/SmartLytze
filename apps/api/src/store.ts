@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -56,6 +57,14 @@ export interface CalibrationAssets {
   extrinsicsMeta: SavedExtrinsicsMeta | null;
 }
 
+interface StructuredSecrets {
+  streams: Record<string, string>;
+  ha: {
+    baseUrl?: string;
+    token?: string;
+  };
+}
+
 export class AppStore {
   readonly db: DatabaseSync;
   readonly dataDir: string;
@@ -63,6 +72,7 @@ export class AppStore {
   readonly snapshotsDir: string;
   readonly replaysDir: string;
   readonly calibrationsDir: string;
+  private secretsCache: StructuredSecrets | null = null;
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir);
@@ -77,6 +87,7 @@ export class AppStore {
     fs.mkdirSync(this.calibrationsDir, { recursive: true });
 
     this.db = new DatabaseSync(path.join(this.dataDir, 'smartlytze.db'));
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS rooms (
         room_id TEXT PRIMARY KEY,
@@ -153,45 +164,73 @@ export class AppStore {
     this.saveRoom(fallback);
   }
 
-  private readSecrets(): Record<string, string> {
-    if (!fs.existsSync(this.secretsPath)) return {};
-    try {
-      return JSON.parse(fs.readFileSync(this.secretsPath, 'utf8')) as Record<string, string>;
-    } catch {
-      return {};
+  private readSecrets(): StructuredSecrets {
+    if (this.secretsCache) return this.secretsCache;
+    if (!fs.existsSync(this.secretsPath)) {
+      this.secretsCache = { streams: {}, ha: {} };
+      return this.secretsCache;
     }
+    const raw = JSON.parse(fs.readFileSync(this.secretsPath, 'utf8')) as Record<string, unknown>;
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      raw.streams &&
+      typeof raw.streams === 'object' &&
+      !Array.isArray(raw.streams)
+    ) {
+      const haObj = (raw.ha && typeof raw.ha === 'object' ? raw.ha : {}) as Record<string, unknown>;
+      this.secretsCache = {
+        streams: { ...(raw.streams as Record<string, string>) },
+        ha: {
+          baseUrl: typeof haObj.baseUrl === 'string' ? haObj.baseUrl : undefined,
+          token: typeof haObj.token === 'string' ? haObj.token : undefined,
+        },
+      };
+      return this.secretsCache;
+    }
+    // Migrate legacy flat secrets.json cleanly without losing existing RTSP/HA credentials
+    const migrated: StructuredSecrets = { streams: {}, ha: {} };
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v !== 'string') continue;
+      if (k === 'ha:baseUrl') migrated.ha.baseUrl = v;
+      else if (k === 'ha:token') migrated.ha.token = v;
+      else migrated.streams[k] = v;
+    }
+    this.secretsCache = migrated;
+    return migrated;
   }
 
-  private writeSecrets(secrets: Record<string, string>): void {
-    const tmp = `${this.secretsPath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(secrets, null, 2), 'utf8');
+  private writeSecrets(secrets: StructuredSecrets): void {
+    const tmp = `${this.secretsPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(secrets, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, this.secretsPath);
+    this.secretsCache = secrets;
   }
 
   setStreamSecret(secretRef: string, streamUrl: string): void {
     const secrets = this.readSecrets();
-    secrets[secretRef] = streamUrl;
+    secrets.streams[secretRef] = streamUrl;
     this.writeSecrets(secrets);
   }
 
   getStreamSecret(secretRef: string): string | null {
     const secrets = this.readSecrets();
-    return secrets[secretRef] ?? null;
+    return secrets.streams[secretRef] ?? null;
   }
 
   deleteStreamSecret(secretRef: string): void {
     const secrets = this.readSecrets();
-    if (secretRef in secrets) {
-      delete secrets[secretRef];
+    if (secretRef in secrets.streams) {
+      delete secrets.streams[secretRef];
       this.writeSecrets(secrets);
     }
   }
 
   setHaConfig(baseUrl: string, token?: string): void {
     const secrets = this.readSecrets();
-    secrets['ha:baseUrl'] = baseUrl.trim().replace(/\/$/, '');
+    secrets.ha.baseUrl = baseUrl.trim().replace(/\/$/, '');
     if (token !== undefined && token.trim() !== '') {
-      secrets['ha:token'] = token.trim();
+      secrets.ha.token = token.trim();
     }
     this.writeSecrets(secrets);
   }
@@ -199,8 +238,8 @@ export class AppStore {
   getHaConfig(envBaseUrl = '', envToken = ''): { baseUrl: string; token: string } {
     const secrets = this.readSecrets();
     return {
-      baseUrl: (secrets['ha:baseUrl'] ?? envBaseUrl).trim().replace(/\/$/, ''),
-      token: (secrets['ha:token'] ?? envToken).trim(),
+      baseUrl: (secrets.ha.baseUrl ?? envBaseUrl).trim().replace(/\/$/, ''),
+      token: (secrets.ha.token ?? envToken).trim(),
     };
   }
 
@@ -214,7 +253,7 @@ export class AppStore {
       const parsed = RoomConfigSchema.parse(JSON.parse(r.config_json));
       parsed.cameras = parsed.cameras.map((cam) => ({
         ...cam,
-        hasSecret: cam.sourceType === 'simulated' || Boolean(secrets[cam.streamSecretRef]),
+        hasSecret: cam.sourceType === 'simulated' || Boolean(secrets.streams[cam.streamSecretRef]),
       }));
       return { room: parsed, version: r.version, updatedAt: r.updated_at };
     });
@@ -230,7 +269,7 @@ export class AppStore {
     const parsed = RoomConfigSchema.parse(JSON.parse(row.config_json));
     parsed.cameras = parsed.cameras.map((cam) => ({
       ...cam,
-      hasSecret: cam.sourceType === 'simulated' || Boolean(secrets[cam.streamSecretRef]),
+      hasSecret: cam.sourceType === 'simulated' || Boolean(secrets.streams[cam.streamSecretRef]),
     }));
     return { room: parsed, version: row.version, updatedAt: row.updated_at };
   }
@@ -246,8 +285,11 @@ export class AppStore {
 
     if (existing) {
       // Save last-known-good snapshot before atomic update
-      const snapPath = path.join(this.snapshotsDir, `${parsed.roomId}.lkg.json`);
-      const tmp = `${snapPath}.tmp`;
+      const snapPath = this.resolveContainedPath(
+        this.snapshotsDir,
+        `${this.safeSegment(parsed.roomId)}.lkg.json`,
+      );
+      const tmp = `${snapPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       fs.writeFileSync(tmp, existing.config_json, 'utf8');
       fs.renameSync(tmp, snapPath);
     }
@@ -267,8 +309,25 @@ export class AppStore {
   }
 
   deleteRoom(roomId: string): boolean {
+    const existing = this.getRoom(roomId);
     const res = this.db.prepare('DELETE FROM rooms WHERE room_id = ?').run(roomId);
-    return Number(res.changes) > 0;
+    if (Number(res.changes) === 0) return false;
+    if (existing) {
+      for (const cam of existing.room.cameras) {
+        this.deleteStreamSecret(cam.streamSecretRef);
+      }
+    }
+    this.db.prepare('DELETE FROM calibrations WHERE room_id = ?').run(roomId);
+    try {
+      const snapPath = this.resolveContainedPath(
+        this.snapshotsDir,
+        `${this.safeSegment(roomId)}.lkg.json`,
+      );
+      if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath);
+    } catch {
+      // ignore cleanup error
+    }
+    return true;
   }
 
   listCalibrations(roomId?: string): CalibrationProfile[] {
@@ -320,6 +379,12 @@ export class AppStore {
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(evt.roomId, evt.entityId, evt.action, evt.dryRun ? 1 : 0, evt.status, evt.detail, now);
+    // Keep table bounded to latest 500 events
+    this.db
+      .prepare(
+        `DELETE FROM ha_events WHERE id NOT IN (SELECT id FROM ha_events ORDER BY id DESC LIMIT 500)`,
+      )
+      .run();
     return {
       id: Number(res.lastInsertRowid),
       ...evt,
@@ -358,7 +423,8 @@ export class AppStore {
 
   saveReplay(sessionId: string, roomId: string, cameraId: string, frames: TelemetryFrame[]): ReplaySummary {
     const createdAt = new Date().toISOString();
-    const filePath = path.join(this.replaysDir, `${sessionId}.jsonl`);
+    const safeSession = this.safeSegment(sessionId);
+    const filePath = this.resolveContainedPath(this.replaysDir, `${safeSession}.jsonl`);
     const lines = frames.map((f) => JSON.stringify(f)).join('\n');
     fs.writeFileSync(filePath, lines, 'utf8');
     this.db
@@ -366,8 +432,29 @@ export class AppStore {
         `INSERT INTO replay_sessions (session_id, room_id, camera_id, frame_count, created_at)
          VALUES (?, ?, ?, ?, ?)`,
       )
-      .run(sessionId, roomId, cameraId, frames.length, createdAt);
-    return { sessionId, roomId, cameraId, frameCount: frames.length, createdAt };
+      .run(safeSession, roomId, cameraId, frames.length, createdAt);
+
+    // Prune older replay sessions beyond 30
+    const staleRows = this.db
+      .prepare(
+        `SELECT session_id FROM replay_sessions
+         WHERE session_id NOT IN (SELECT session_id FROM replay_sessions ORDER BY created_at DESC LIMIT 30)`,
+      )
+      .all() as Array<{ session_id: string }>;
+    for (const stale of staleRows) {
+      this.db.prepare('DELETE FROM replay_sessions WHERE session_id = ?').run(stale.session_id);
+      try {
+        const stalePath = this.resolveContainedPath(
+          this.replaysDir,
+          `${this.safeSegment(stale.session_id)}.jsonl`,
+        );
+        if (fs.existsSync(stalePath)) fs.unlinkSync(stalePath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+
+    return { sessionId: safeSession, roomId, cameraId, frameCount: frames.length, createdAt };
   }
 
   listReplays(): ReplaySummary[] {
@@ -393,28 +480,45 @@ export class AppStore {
   }
 
   getReplayFrames(sessionId: string): TelemetryFrame[] {
-    const filePath = path.join(this.replaysDir, `${sessionId}.jsonl`);
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(sessionId)) return [];
+    const filePath = this.resolveContainedPath(this.replaysDir, `${sessionId}.jsonl`);
     if (!fs.existsSync(filePath)) return [];
     const text = fs.readFileSync(filePath, 'utf8').trim();
     if (!text) return [];
-    return text.split('\n').map((line) => JSON.parse(line) as TelemetryFrame);
+    const frames: TelemetryFrame[] = [];
+    for (const line of text.split('\n')) {
+      try {
+        frames.push(JSON.parse(line) as TelemetryFrame);
+      } catch {
+        // Skip corrupt lines rather than failing entire replay
+      }
+    }
+    return frames;
   }
 
   private safeSegment(raw: string): string {
-    const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+    const cleaned = raw
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/\.{2,}/g, '_')
+      .replace(/^\.+/, '');
     return cleaned || 'default';
   }
 
-  private getCalibrationDir(calibrationId: string): string {
-    const dir = path.resolve(this.calibrationsDir, this.safeSegment(calibrationId));
-    if (!dir.startsWith(this.calibrationsDir + path.sep)) {
-      throw new Error('Invalid calibrationId');
+  private resolveContainedPath(baseDir: string, filename: string): string {
+    const resolvedBase = path.resolve(baseDir);
+    const fullPath = path.resolve(resolvedBase, filename);
+    if (!fullPath.startsWith(resolvedBase + path.sep)) {
+      throw new Error('Invalid path outside storage directory');
     }
-    return dir;
+    return fullPath;
+  }
+
+  private getCalibrationDir(calibrationId: string): string {
+    return this.resolveContainedPath(this.calibrationsDir, this.safeSegment(calibrationId));
   }
 
   private writeAtomicJson(filePath: string, value: unknown): void {
-    const tmp = `${filePath}.tmp`;
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
     fs.renameSync(tmp, filePath);
   }
@@ -422,7 +526,7 @@ export class AppStore {
   private writeBase64Jpeg(filePath: string, b64: string): void {
     const raw = b64.includes(',') ? b64.slice(b64.indexOf(',') + 1) : b64;
     const buf = Buffer.from(raw, 'base64');
-    const tmp = `${filePath}.tmp`;
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, buf);
     fs.renameSync(tmp, filePath);
   }
@@ -515,8 +619,13 @@ export class AppStore {
     const keepFiles = new Set<string>();
     const savedList: SavedIntrinsicsSample[] = samples.map((s, idx) => {
       const safeId = this.safeSegment(s.id || `s-${idx}`);
-      const imageFile = s.imageFile ? this.safeSegment(s.imageFile) : `sample-${safeId}.jpg`;
-      const imagePath = path.join(calDir, imageFile);
+      // Restrict imageFile strictly to sample-*.jpg so user input can never overwrite metadata/extrinsics files
+      const requestedFile =
+        s.imageFile && /^sample-[a-zA-Z0-9._-]+\.jpg$/.test(s.imageFile) && !s.imageFile.includes('..')
+          ? s.imageFile
+          : `sample-${safeId}.jpg`;
+      const imageFile = requestedFile;
+      const imagePath = this.resolveContainedPath(calDir, imageFile);
       if (s.previewJpegB64) {
         this.writeBase64Jpeg(imagePath, s.previewJpegB64);
       }

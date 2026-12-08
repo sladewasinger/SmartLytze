@@ -133,3 +133,33 @@ test('AppStore persists calibration sample images, extrinsics previews, and bloc
   assert.equal(store.getCalibrationAssets('cal-cam-1').samples.length, 0);
   assert.equal(store.getCalibrationAssetFile('cal-cam-1', 'sample-samp-1.jpg'), null);
 });
+
+test('AppStore migrates legacy flat secrets, isolates stream vs HA keys, and blocks replay traversal', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartlytze-sec-test-'));
+  // Seed a legacy flat secrets.json like existing installs have
+  fs.writeFileSync(
+    path.join(tmpDir, 'secrets.json'),
+    JSON.stringify({
+      'living-room:cam-1': 'rtsp://user:pass@192.168.1.50:554/ch0',
+      'ha:baseUrl': 'http://homeassistant.local:8123',
+      'ha:token': 'super-secret-ha-token',
+    }),
+    'utf8',
+  );
+
+  const store = new AppStore(tmpDir);
+  assert.equal(store.getStreamSecret('living-room:cam-1'), 'rtsp://user:pass@192.168.1.50:554/ch0');
+  assert.deepEqual(store.getHaConfig(), {
+    baseUrl: 'http://homeassistant.local:8123',
+    token: 'super-secret-ha-token',
+  });
+
+  // Stream namespace must NOT expose or delete ha:token
+  assert.equal(store.getStreamSecret('ha:token'), null);
+  store.deleteStreamSecret('ha:token');
+  assert.equal(store.getHaConfig().token, 'super-secret-ha-token');
+
+  // Replay path traversal must return empty array
+  assert.deepEqual(store.getReplayFrames('../secrets'), []);
+  assert.deepEqual(store.getReplayFrames('..\\secrets'), []);
+});

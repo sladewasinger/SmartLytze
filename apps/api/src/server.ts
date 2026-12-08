@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -11,34 +11,77 @@ import {
   CalibrationProfileSchema,
   CharucoBoardSpecSchema,
   RoomConfigSchema,
+  SafeIdSchema,
   computeWallBoardGeometry,
+  getWallCornersRoom,
   selectPointingTarget,
   type CalibrationProfile,
   type CameraConfig,
   type RoomConfig,
   type TelemetryFrame,
 } from '@smartlytze/contracts';
-import { AppStore } from './store.js';
+import { AppStore, type HaActionEvent } from './store.js';
 
 const CURRENT_DIR =
   typeof import.meta.dirname === 'string'
     ? import.meta.dirname
     : path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(CURRENT_DIR, '../../..');
-const PORT = Number(process.env.PORT ?? 3001);
+const PORT = Number.parseInt(process.env.PORT || '3001', 10) || 3001;
 const HOST = process.env.HOST ?? '127.0.0.1';
 const VISION_URL = process.env.VISION_SERVICE_URL ?? 'http://127.0.0.1:8001';
 const DATA_DIR = process.env.DATA_DIR ?? path.join(REPO_ROOT, 'data');
 const EXAMPLE_ROOM_PATH = path.join(REPO_ROOT, 'configs', 'example-room.json');
 const HA_BASE_URL = process.env.HA_BASE_URL ?? '';
 const HA_TOKEN = process.env.HA_TOKEN ?? '';
+const FORCE_HA_DRY_RUN = process.env.HA_DRY_RUN?.toLowerCase() === 'true';
+const EXTRA_ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
+
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  if (EXTRA_ALLOWED_ORIGINS.has(origin)) return true;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local')) return true;
+    // Allow RFC1918 private LAN origins (for phone/tablet access on local Wi-Fi)
+    if (
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(h)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 const store = new AppStore(DATA_DIR);
 store.seedDefaultRoomIfEmpty(EXAMPLE_ROOM_PATH);
 
 const app = Fastify({ logger: false, bodyLimit: 15 * 1024 * 1024 });
-await app.register(cors, { origin: true });
+await app.register(cors, {
+  origin: (origin, cb) => cb(null, isAllowedOrigin(origin)),
+});
 await app.register(websocket);
+
+async function safeParseJson(res: Response): Promise<Record<string, unknown>> {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return { detail: text };
+  }
+}
 
 async function visionFetch(endpoint: string, init?: RequestInit): Promise<Response> {
   try {
@@ -93,21 +136,33 @@ async function syncRoomAudioConfig(room: RoomConfig): Promise<void> {
   }
 }
 
+async function syncRoomToVision(room: RoomConfig): Promise<void> {
+  for (const cam of room.cameras) {
+    await syncCameraToVision(cam);
+  }
+  await syncRoomAudioConfig(room);
+}
+
 async function syncAllCameras(): Promise<void> {
   for (const entry of store.listRooms()) {
-    for (const cam of entry.room.cameras) {
-      await syncCameraToVision(cam);
-    }
-    await syncRoomAudioConfig(entry.room);
+    await syncRoomToVision(entry.room);
   }
 }
 
-function findCameraById(cameraId: string): CameraConfig | null {
+function findCameraWithRoom(cameraId: string): { cam: CameraConfig; room: RoomConfig } | null {
   for (const entry of store.listRooms()) {
     const found = entry.room.cameras.find((c) => c.id === cameraId);
-    if (found) return found;
+    if (found) return { cam: found, room: entry.room };
   }
   return null;
+}
+
+async function ensureCameraSynced(cameraId: string): Promise<boolean> {
+  const found = findCameraWithRoom(cameraId);
+  if (!found) return false;
+  await syncCameraToVision(found.cam);
+  await syncRoomAudioConfig(found.room);
+  return true;
 }
 
 app.get('/api/health', async () => {
@@ -140,7 +195,17 @@ app.put('/api/rooms/:roomId', async (req, reply) => {
   if (!parsed.success) {
     return reply.code(400).send({ error: parsed.error.flatten() });
   }
-  const saved = store.saveRoom(parsed.data);
+  // Preserve server-owned streamSecretRef values so clients cannot forge or redirect secrets
+  const existing = store.getRoom(roomId);
+  const existingCamRefs = new Map(existing?.room.cameras.map((c) => [c.id, c.streamSecretRef]) ?? []);
+  const sanitizedRoom: RoomConfig = {
+    ...parsed.data,
+    cameras: parsed.data.cameras.map((cam) => ({
+      ...cam,
+      streamSecretRef: existingCamRefs.get(cam.id) ?? `${roomId}:${cam.id}`,
+    })),
+  };
+  const saved = store.saveRoom(sanitizedRoom);
   void syncRoomAudioConfig(saved.room);
   return saved;
 });
@@ -150,24 +215,38 @@ app.post('/api/rooms/import', async (req, reply) => {
   if (!parsed.success) {
     return reply.code(400).send({ error: parsed.error.flatten() });
   }
-  const saved = store.saveRoom(parsed.data);
-  for (const cam of saved.room.cameras) {
-    await syncCameraToVision(cam);
-  }
+  const existing = store.getRoom(parsed.data.roomId);
+  const existingCamRefs = new Map(existing?.room.cameras.map((c) => [c.id, c.streamSecretRef]) ?? []);
+  const sanitizedRoom: RoomConfig = {
+    ...parsed.data,
+    cameras: parsed.data.cameras.map((cam) => ({
+      ...cam,
+      streamSecretRef: existingCamRefs.get(cam.id) ?? `${parsed.data.roomId}:${cam.id}`,
+    })),
+  };
+  const saved = store.saveRoom(sanitizedRoom);
+  await syncRoomToVision(saved.room);
   return saved;
 });
 
 app.delete('/api/rooms/:roomId', async (req, reply) => {
   const { roomId } = req.params as { roomId: string };
-  const ok = store.deleteRoom(roomId);
-  if (!ok) return reply.code(404).send({ error: 'Room not found' });
+  const existing = store.getRoom(roomId);
+  if (!existing) return reply.code(404).send({ error: 'Room not found' });
+  for (const cam of existing.room.cameras) {
+    await visionFetch(`/cameras/${encodeURIComponent(cam.id)}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(2000),
+    }).catch(() => {});
+  }
+  store.deleteRoom(roomId);
   return { deleted: roomId };
 });
 
 // ---------------- Cameras & Feed ----------------
 
 const UpsertCameraBody = z.object({
-  id: z.string().min(1),
+  id: SafeIdSchema,
   name: z.string().min(1),
   sourceType: z.enum(['rtsp', 'simulated', 'webcam']),
   streamUrl: z.string().optional(),
@@ -183,21 +262,21 @@ app.post('/api/rooms/:roomId/cameras', async (req, reply) => {
   const body = UpsertCameraBody.safeParse(req.body);
   if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
 
-  const secretRef = `${roomId}:${body.data.id}`;
+  const prevCam = existingRoom.room.cameras.find((c) => c.id === body.data.id);
+  const targetSecretRef = prevCam?.streamSecretRef ?? `${roomId}:${body.data.id}`;
   if (body.data.streamUrl && body.data.streamUrl.trim() !== '') {
-    store.setStreamSecret(secretRef, body.data.streamUrl.trim());
+    store.setStreamSecret(targetSecretRef, body.data.streamUrl.trim());
   }
 
-  const prevCam = existingRoom.room.cameras.find((c) => c.id === body.data.id);
   const newCam: CameraConfig = {
     id: body.data.id,
     name: body.data.name,
     sourceType: body.data.sourceType,
-    streamSecretRef: prevCam?.streamSecretRef ?? secretRef,
+    streamSecretRef: targetSecretRef,
     hasSecret:
       body.data.sourceType === 'simulated' ||
       Boolean(body.data.streamUrl?.trim()) ||
-      Boolean(store.getStreamSecret(prevCam?.streamSecretRef ?? secretRef)),
+      Boolean(store.getStreamSecret(targetSecretRef)),
     calibrationId: prevCam?.calibrationId ?? null,
     audioTriggerEnabled: body.data.audioTriggerEnabled,
     enabled: body.data.enabled,
@@ -212,6 +291,7 @@ app.post('/api/rooms/:roomId/cameras', async (req, reply) => {
   };
   const saved = store.saveRoom(nextRoom);
   await syncCameraToVision(newCam);
+  await syncRoomAudioConfig(saved.room);
   return saved;
 });
 
@@ -254,12 +334,13 @@ app.post('/api/cameras/probe', async (req, reply) => {
   const res = await visionFetch('/probe', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(10000),
     body: JSON.stringify({
       sourceType: body.data.sourceType,
       streamUrl,
     }),
   });
-  return reply.code(res.status).send(await res.json());
+  return reply.code(res.status).send(await safeParseJson(res));
 });
 
 app.post('/api/cameras/:cameraId/sim-mode', async (req, reply) => {
@@ -267,39 +348,42 @@ app.post('/api/cameras/:cameraId/sim-mode', async (req, reply) => {
   const res = await visionFetch(`/cameras/${encodeURIComponent(cameraId)}/sim-mode`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(5000),
     body: JSON.stringify(req.body ?? {}),
   });
-  return reply.code(res.status).send(await res.json());
+  return reply.code(res.status).send(await safeParseJson(res));
 });
 
 app.get('/api/cameras/:cameraId/audio/status', async (req, reply) => {
   const { cameraId } = req.params as { cameraId: string };
-  const res = await visionFetch(`/cameras/${encodeURIComponent(cameraId)}/audio/status`);
-  return reply.code(res.status).send(await res.json());
+  const res = await visionFetch(`/cameras/${encodeURIComponent(cameraId)}/audio/status`, {
+    signal: AbortSignal.timeout(3000),
+  });
+  return reply.code(res.status).send(await safeParseJson(res));
 });
 
 app.post('/api/cameras/:cameraId/audio/test-clap', async (req, reply) => {
   const { cameraId } = req.params as { cameraId: string };
-  const body = (req.body as { clapCount?: number } | undefined) ?? {};
+  const body = z
+    .object({ clapCount: z.number().int().min(2).max(5).optional() })
+    .safeParse(req.body ?? {});
+  if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
   const res = await visionFetch(`/cameras/${encodeURIComponent(cameraId)}/audio/test-clap`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(3000),
+    body: JSON.stringify(body.data),
   });
-  return reply.code(res.status).send(await res.json());
+  return reply.code(res.status).send(await safeParseJson(res));
 });
 
 app.get('/api/cameras/:cameraId/frame.jpg', async (req, reply) => {
   const { cameraId } = req.params as { cameraId: string };
   const qs = new URLSearchParams(req.query as Record<string, string>).toString();
   const url = `/cameras/${encodeURIComponent(cameraId)}/frame.jpg${qs ? `?${qs}` : ''}`;
-  let res = await visionFetch(url);
-  if (res.status === 404) {
-    const cam = findCameraById(cameraId);
-    if (cam) {
-      await syncCameraToVision(cam);
-      res = await visionFetch(url);
-    }
+  let res = await visionFetch(url, { signal: AbortSignal.timeout(8000) });
+  if (res.status === 404 && (await ensureCameraSynced(cameraId))) {
+    res = await visionFetch(url, { signal: AbortSignal.timeout(8000) });
   }
   if (!res.ok) return reply.code(res.status).send(await res.text());
   const buf = Buffer.from(await res.arrayBuffer());
@@ -312,18 +396,19 @@ app.get('/api/cameras/:cameraId/stream.mjpeg', async (req, reply) => {
   const { cameraId } = req.params as { cameraId: string };
   const qs = new URLSearchParams(req.query as Record<string, string>).toString();
   const url = `/cameras/${encodeURIComponent(cameraId)}/stream.mjpeg${qs ? `?${qs}` : ''}`;
-  let res = await visionFetch(url);
-  if (res.status === 404) {
-    const cam = findCameraById(cameraId);
-    if (cam) {
-      await syncCameraToVision(cam);
-      res = await visionFetch(url);
-    }
+  const ac = new AbortController();
+  req.raw.on('close', () => ac.abort());
+
+  let res = await visionFetch(url, { signal: ac.signal });
+  if (res.status === 404 && (await ensureCameraSynced(cameraId))) {
+    res = await visionFetch(url, { signal: ac.signal });
   }
   if (!res.ok || !res.body) return reply.code(res.status).send('Stream unavailable');
   reply.header('content-type', res.headers.get('content-type') || 'multipart/x-mixed-replace; boundary=frame');
   reply.header('cache-control', 'no-store');
-  return reply.send(Readable.fromWeb(res.body as unknown as import('stream/web').ReadableStream));
+  const nodeStream = Readable.fromWeb(res.body as unknown as import('stream/web').ReadableStream);
+  req.raw.on('close', () => nodeStream.destroy());
+  return reply.send(nodeStream);
 });
 
 // ---------------- Calibration ----------------
@@ -343,61 +428,67 @@ app.post('/api/calibration/intrinsics/detect', async (req, reply) => {
   let res = await visionFetch('/calibration/intrinsics/detect', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(15000),
     body: bodyStr,
   });
-  if (res.status === 404 && payload?.cameraId) {
-    const cam = findCameraById(payload.cameraId);
-    if (cam) {
-      await syncCameraToVision(cam);
-      res = await visionFetch('/calibration/intrinsics/detect', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: bodyStr,
-      });
-    }
+  if (res.status === 404 && payload?.cameraId && (await ensureCameraSynced(payload.cameraId))) {
+    res = await visionFetch('/calibration/intrinsics/detect', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: AbortSignal.timeout(15000),
+      body: bodyStr,
+    });
   }
-  const text = await res.text();
-  try {
-    const parsed = JSON.parse(text) as Record<string, unknown>;
-    if (res.ok && parsed.detected && payload?.cameraId) {
-      const cam = findCameraById(payload.cameraId);
-      const calId = payload.calibrationId || cam?.calibrationId || `cal-${payload.cameraId}`;
-      const sampleId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const saved = store.addIntrinsicsSampleAsset(calId, {
-        id: sampleId,
-        cornerCount: Number(parsed.cornerCount ?? 0),
-        totalCorners: Number(parsed.totalCorners ?? 0),
-        corners2d: (parsed.corners2d as number[][]) ?? [],
-        cornerIds: (parsed.cornerIds as number[]) ?? [],
-        imageWidth: Number(parsed.imageWidth ?? 1920),
-        imageHeight: Number(parsed.imageHeight ?? 1080),
-        coverageBbox: (parsed.coverageBbox as number[] | null) ?? null,
-        previewJpegB64: typeof parsed.previewJpegB64 === 'string' ? parsed.previewJpegB64 : undefined,
-      });
-      parsed.sampleId = saved.id;
-      parsed.imageFile = saved.imageFile;
-      parsed.previewUrl = saved.previewUrl;
-    }
-    return reply.code(res.status).send(parsed);
-  } catch {
-    return reply.code(res.status).send({ detail: text || `HTTP ${res.status}` });
+  const parsed = await safeParseJson(res);
+  if (res.ok && parsed.detected && payload?.cameraId) {
+    const found = findCameraWithRoom(payload.cameraId);
+    const calId = payload.calibrationId || found?.cam.calibrationId || `cal-${payload.cameraId}`;
+    const sampleId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const saved = store.addIntrinsicsSampleAsset(calId, {
+      id: sampleId,
+      cornerCount: Number(parsed.cornerCount ?? 0),
+      totalCorners: Number(parsed.totalCorners ?? 0),
+      corners2d: (parsed.corners2d as number[][]) ?? [],
+      cornerIds: (parsed.cornerIds as number[]) ?? [],
+      imageWidth: Number(parsed.imageWidth ?? 1920),
+      imageHeight: Number(parsed.imageHeight ?? 1080),
+      coverageBbox: (parsed.coverageBbox as number[] | null) ?? null,
+      previewJpegB64: typeof parsed.previewJpegB64 === 'string' ? parsed.previewJpegB64 : undefined,
+    });
+    parsed.sampleId = saved.id;
+    parsed.imageFile = saved.imageFile;
+    parsed.previewUrl = saved.previewUrl;
   }
+  return reply.code(res.status).send(parsed);
+});
+
+const IntrinsicsSampleInputSchema = z.object({
+  id: z.string().optional(),
+  cornerCount: z.number().int().nonnegative().optional(),
+  totalCorners: z.number().int().nonnegative().optional(),
+  corners2d: z.array(z.array(z.number()).length(2)),
+  cornerIds: z.array(z.number().int().nonnegative()),
+  imageWidth: z.number().int().positive().optional(),
+  imageHeight: z.number().int().positive().optional(),
+  coverageBbox: z.array(z.number()).nullable().optional(),
+  imageFile: z.string().optional(),
+  previewJpegB64: z.string().optional(),
 });
 
 app.post('/api/calibration/intrinsics/solve', async (req, reply) => {
   const body = z
     .object({
-      roomId: z.string().min(1),
-      cameraId: z.string().min(1),
+      roomId: SafeIdSchema,
+      cameraId: SafeIdSchema,
       boardSpec: CharucoBoardSpecSchema,
       imageWidth: z.number().int().positive(),
       imageHeight: z.number().int().positive(),
-      samples: z.array(z.any()),
+      samples: z.array(IntrinsicsSampleInputSchema).min(3),
     })
     .safeParse(req.body);
   if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
 
-  const visionSamples = body.data.samples.map((s: Record<string, unknown>) => ({
+  const visionSamples = body.data.samples.map((s) => ({
     corners2d: s.corners2d,
     cornerIds: s.cornerIds,
   }));
@@ -405,6 +496,7 @@ app.post('/api/calibration/intrinsics/solve', async (req, reply) => {
   const res = await visionFetch('/calibration/intrinsics/solve', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
       boardSpec: body.data.boardSpec,
       imageWidth: body.data.imageWidth,
@@ -412,7 +504,7 @@ app.post('/api/calibration/intrinsics/solve', async (req, reply) => {
       samples: visionSamples,
     }),
   });
-  const data = (await res.json()) as Record<string, unknown>;
+  const data = await safeParseJson(res);
   if (!res.ok) return reply.code(res.status).send(data);
 
   const roomEntry = store.getRoom(body.data.roomId);
@@ -420,6 +512,10 @@ app.post('/api/calibration/intrinsics/solve', async (req, reply) => {
   const existingCal = cam?.calibrationId ? store.getCalibration(cam.calibrationId) : null;
   const now = new Date().toISOString();
   const calId = existingCal?.calibrationId ?? `cal-${body.data.cameraId}`;
+  const hadExtrinsics = Boolean(existingCal?.extrinsics);
+  const resolutionChanged =
+    Boolean(existingCal) &&
+    (existingCal!.imageWidth !== data.imageWidth || existingCal!.imageHeight !== data.imageHeight);
 
   const profile: CalibrationProfile = CalibrationProfileSchema.parse({
     calibrationId: calId,
@@ -434,9 +530,11 @@ app.post('/api/calibration/intrinsics/solve', async (req, reply) => {
     intrinsicsRmsErrorPx: data.rmsErrorPx,
     intrinsicsSampleCount: data.sampleCount,
     boardSpec: body.data.boardSpec,
-    extrinsics: existingCal?.extrinsics ?? null,
-    stale: false,
-    staleReason: null,
+    extrinsics: resolutionChanged ? null : (existingCal?.extrinsics ?? null),
+    stale: hadExtrinsics,
+    staleReason: hadExtrinsics
+      ? 'Lens intrinsics updated — re-run Step 3 (Locate Camera) to align extrinsics.'
+      : null,
     createdAt: existingCal?.createdAt ?? now,
     updatedAt: now,
   });
@@ -451,18 +549,18 @@ app.post('/api/calibration/intrinsics/solve', async (req, reply) => {
   const totalCorners = (body.data.boardSpec.squaresX - 1) * (body.data.boardSpec.squaresY - 1);
   store.saveIntrinsicsAssets(
     calId,
-    body.data.samples.map((s: Record<string, unknown>, idx: number) => ({
-      id: typeof s.id === 'string' && s.id ? s.id : `sample-${idx}`,
-      cornerCount: Number(s.cornerCount ?? (Array.isArray(s.cornerIds) ? s.cornerIds.length : 0)),
-      totalCorners: Number(s.totalCorners ?? totalCorners),
-      corners2d: (s.corners2d as number[][]) ?? [],
-      cornerIds: (s.cornerIds as number[]) ?? [],
-      imageWidth: Number(s.imageWidth ?? body.data.imageWidth),
-      imageHeight: Number(s.imageHeight ?? body.data.imageHeight),
-      coverageBbox: (s.coverageBbox as number[] | null) ?? null,
+    body.data.samples.map((s, idx) => ({
+      id: s.id || `sample-${idx}`,
+      cornerCount: s.cornerCount ?? s.cornerIds.length,
+      totalCorners: s.totalCorners ?? totalCorners,
+      corners2d: s.corners2d,
+      cornerIds: s.cornerIds,
+      imageWidth: s.imageWidth ?? body.data.imageWidth,
+      imageHeight: s.imageHeight ?? body.data.imageHeight,
+      coverageBbox: s.coverageBbox ?? null,
       rmsErrorPx: errByIdx.get(idx) ?? null,
-      imageFile: typeof s.imageFile === 'string' ? s.imageFile : undefined,
-      previewJpegB64: typeof s.previewJpegB64 === 'string' ? s.previewJpegB64 : undefined,
+      imageFile: s.imageFile,
+      previewJpegB64: s.previewJpegB64,
     })),
   );
 
@@ -481,9 +579,9 @@ app.post('/api/calibration/intrinsics/solve', async (req, reply) => {
 app.post('/api/calibration/extrinsics/solve', async (req, reply) => {
   const body = z
     .object({
-      roomId: z.string().min(1),
-      cameraId: z.string().min(1),
-      calibrationId: z.string().min(1),
+      roomId: SafeIdSchema,
+      cameraId: SafeIdSchema,
+      calibrationId: SafeIdSchema,
       wallPlacement: BoardWallPlacementSchema,
       boardSpec: CharucoBoardSpecSchema.optional(),
       imageB64: z.string().optional(),
@@ -496,26 +594,40 @@ app.post('/api/calibration/extrinsics/solve', async (req, reply) => {
 
   const cal = store.getCalibration(body.data.calibrationId);
   if (!cal) return reply.code(404).send({ error: 'Calibration profile not found (run intrinsics first)' });
+  if (cal.roomId !== body.data.roomId || cal.cameraId !== body.data.cameraId) {
+    return reply.code(400).send({ error: 'Calibration profile does not match room/camera' });
+  }
 
   const spec = body.data.boardSpec ?? cal.boardSpec;
   const geom = computeWallBoardGeometry(roomEntry.room.dimensions, body.data.wallPlacement, spec);
 
-  const res = await visionFetch('/calibration/extrinsics/solve', {
+  const payloadStr = JSON.stringify({
+    cameraId: body.data.cameraId,
+    boardSpec: spec,
+    cameraMatrix: cal.cameraMatrix,
+    distCoeffs: cal.distCoeffs,
+    boardTopLeftRoom: geom.topLeft,
+    rightDirRoom: geom.rightDir,
+    upDirRoom: geom.upDir,
+    roomDimensions: roomEntry.room.dimensions,
+    imageB64: body.data.imageB64,
+  });
+
+  let res = await visionFetch('/calibration/extrinsics/solve', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      cameraId: body.data.cameraId,
-      boardSpec: spec,
-      cameraMatrix: cal.cameraMatrix,
-      distCoeffs: cal.distCoeffs,
-      boardTopLeftRoom: geom.topLeft,
-      rightDirRoom: geom.rightDir,
-      upDirRoom: geom.upDir,
-      roomDimensions: roomEntry.room.dimensions,
-      imageB64: body.data.imageB64,
-    }),
+    signal: AbortSignal.timeout(15000),
+    body: payloadStr,
   });
-  const data = (await res.json()) as Record<string, unknown>;
+  if (res.status === 404 && (await ensureCameraSynced(body.data.cameraId))) {
+    res = await visionFetch('/calibration/extrinsics/solve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: AbortSignal.timeout(15000),
+      body: payloadStr,
+    });
+  }
+  const data = await safeParseJson(res);
   if (!res.ok) return reply.code(res.status).send(data);
 
   const now = new Date().toISOString();
@@ -552,9 +664,9 @@ app.post('/api/calibration/extrinsics/solve', async (req, reply) => {
 app.post('/api/calibration/extrinsics/solve-points', async (req, reply) => {
   const body = z
     .object({
-      roomId: z.string().min(1),
-      cameraId: z.string().min(1),
-      calibrationId: z.string().min(1),
+      roomId: SafeIdSchema,
+      cameraId: SafeIdSchema,
+      calibrationId: SafeIdSchema,
       wall: z.enum(['north_ymax', 'south_y0', 'west_x0', 'east_xmax']),
       /** Four 2D pixel points [Top-Left, Top-Right, Bottom-Right, Bottom-Left] on the full-res frame. */
       imagePoints2d: z.array(z.tuple([z.number(), z.number()])).length(4),
@@ -567,23 +679,11 @@ app.post('/api/calibration/extrinsics/solve-points', async (req, reply) => {
 
   const cal = store.getCalibration(body.data.calibrationId);
   if (!cal) return reply.code(404).send({ error: 'Calibration profile not found (run lens calibration first)' });
-
-  const [L, W, H] = roomEntry.room.dimensions;
-  let objectPoints3d: Array<[number, number, number]>;
-  switch (body.data.wall) {
-    case 'north_ymax':
-      objectPoints3d = [[0, W, H], [L, W, H], [L, W, 0], [0, W, 0]];
-      break;
-    case 'south_y0':
-      objectPoints3d = [[L, 0, H], [0, 0, H], [0, 0, 0], [L, 0, 0]];
-      break;
-    case 'west_x0':
-      objectPoints3d = [[0, 0, H], [0, W, H], [0, W, 0], [0, 0, 0]];
-      break;
-    case 'east_xmax':
-      objectPoints3d = [[L, W, H], [L, 0, H], [L, 0, 0], [L, W, 0]];
-      break;
+  if (cal.roomId !== body.data.roomId || cal.cameraId !== body.data.cameraId) {
+    return reply.code(400).send({ error: 'Calibration profile does not match room/camera' });
   }
+
+  const objectPoints3d = getWallCornersRoom(roomEntry.room.dimensions, body.data.wall);
 
   const payloadStr = JSON.stringify({
     cameraId: body.data.cameraId,
@@ -597,21 +697,19 @@ app.post('/api/calibration/extrinsics/solve-points', async (req, reply) => {
   let res = await visionFetch('/calibration/extrinsics/solve-points', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(15000),
     body: payloadStr,
   });
-  if (res.status === 404) {
-    const cam = findCameraById(body.data.cameraId);
-    if (cam) {
-      await syncCameraToVision(cam);
-      res = await visionFetch('/calibration/extrinsics/solve-points', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: payloadStr,
-      });
-    }
+  if (res.status === 404 && (await ensureCameraSynced(body.data.cameraId))) {
+    res = await visionFetch('/calibration/extrinsics/solve-points', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: AbortSignal.timeout(15000),
+      body: payloadStr,
+    });
   }
 
-  const data = (await res.json()) as Record<string, unknown>;
+  const data = await safeParseJson(res);
   if (!res.ok) return reply.code(res.status).send(data);
 
   const now = new Date().toISOString();
@@ -686,7 +784,8 @@ app.post('/api/calibrations/:calibrationId/mark-stale', async (req, reply) => {
   const { calibrationId } = req.params as { calibrationId: string };
   const cal = store.getCalibration(calibrationId);
   if (!cal) return reply.code(404).send({ error: 'Calibration not found' });
-  const reason = (req.body as { reason?: string } | undefined)?.reason ?? 'Marked stale by user';
+  const parsedBody = z.object({ reason: z.string().min(1).max(200).optional() }).safeParse(req.body ?? {});
+  const reason = parsedBody.success ? (parsedBody.data.reason ?? 'Marked stale by user') : 'Marked stale by user';
   return store.saveCalibration({
     ...cal,
     stale: true,
@@ -704,24 +803,28 @@ async function triggerHomeAssistantToggle(
   entityId: string,
   actionMode: 'toggle' | 'turn_on' | 'turn_off' = 'toggle',
   forceLive = false,
-): Promise<void> {
+): Promise<HaActionEvent> {
   const ha = store.getHaConfig(HA_BASE_URL, HA_TOKEN);
   const domain = entityId.includes('.') ? entityId.split('.')[0] : 'light';
-  const serviceDomain = domain === 'switch' ? 'switch' : 'light';
+  const serviceDomain =
+    domain === 'light' || domain === 'switch' || domain === 'fan' || domain === 'input_boolean'
+      ? domain
+      : 'homeassistant';
 
-  if ((!forceLive && room.dryRun) || !ha.baseUrl || !ha.token) {
-    store.recordHaEvent({
+  const effectiveDryRun = FORCE_HA_DRY_RUN || (!forceLive && room.dryRun);
+  if (effectiveDryRun || !ha.baseUrl || !ha.token) {
+    return store.recordHaEvent({
       roomId: room.roomId,
       entityId,
       action: `${serviceDomain}.${actionMode}`,
       dryRun: true,
       status: 'simulated',
-      detail:
-        !forceLive && room.dryRun
+      detail: FORCE_HA_DRY_RUN
+        ? 'Global HA_DRY_RUN=true environment override active'
+        : !forceLive && room.dryRun
           ? 'Safe Test Mode (Dry-Run) enabled'
           : 'Home Assistant URL or token not configured',
     });
-    return;
   }
 
   try {
@@ -752,9 +855,10 @@ async function triggerHomeAssistantToggle(
         Authorization: `Bearer ${ha.token}`,
         'Content-Type': 'application/json',
       },
+      signal: AbortSignal.timeout(4000),
       body: JSON.stringify({ entity_id: entityId }),
     });
-    store.recordHaEvent({
+    return store.recordHaEvent({
       roomId: room.roomId,
       entityId,
       action: `${serviceDomain}.${serviceAction}`,
@@ -763,7 +867,7 @@ async function triggerHomeAssistantToggle(
       detail: res.ok ? `Sent ${serviceDomain}.${serviceAction} via Home Assistant` : await res.text(),
     });
   } catch (err) {
-    store.recordHaEvent({
+    return store.recordHaEvent({
       roomId: room.roomId,
       entityId,
       action: `${serviceDomain}.${actionMode}`,
@@ -791,6 +895,34 @@ app.put('/api/ha/config', async (req, reply) => {
     .safeParse(req.body);
   if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
 
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(body.data.baseUrl);
+  } catch {
+    return reply.code(400).send({ error: 'Invalid Home Assistant URL' });
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    return reply.code(400).send({ error: 'Home Assistant URL must use http:// or https://' });
+  }
+
+  // Prevent reusing a stored token against a newly changed host/origin
+  const prevHa = store.getHaConfig(HA_BASE_URL, HA_TOKEN);
+  const newOrigin = parsedUrl.origin;
+  let prevOrigin = '';
+  if (prevHa.baseUrl) {
+    try {
+      prevOrigin = new URL(prevHa.baseUrl).origin;
+    } catch {
+      prevOrigin = '';
+    }
+  }
+  const hasNewToken = Boolean(body.data.token && body.data.token.trim() !== '');
+  if (prevOrigin && prevOrigin !== newOrigin && !hasNewToken) {
+    return reply.code(400).send({
+      error: 'Changing the Home Assistant URL requires re-entering the Long-Lived Access Token.',
+    });
+  }
+
   store.setHaConfig(body.data.baseUrl, body.data.token);
   const ha = store.getHaConfig(HA_BASE_URL, HA_TOKEN);
   if (!ha.token) {
@@ -800,6 +932,7 @@ app.put('/api/ha/config', async (req, reply) => {
   try {
     const res = await fetch(`${ha.baseUrl}/api/`, {
       headers: { Authorization: `Bearer ${ha.token}` },
+      signal: AbortSignal.timeout(5000),
     });
     const text = await res.text();
     return {
@@ -828,6 +961,7 @@ app.get('/api/ha/lights', async (_req, reply) => {
   try {
     const res = await fetch(`${ha.baseUrl}/api/states`, {
       headers: { Authorization: `Bearer ${ha.token}` },
+      signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) {
       return reply.code(res.status).send({ error: await res.text() });
@@ -857,8 +991,8 @@ app.get('/api/ha/events', async () => {
 app.post('/api/ha/toggle', async (req, reply) => {
   const body = z
     .object({
-      roomId: z.string(),
-      entityId: z.string(),
+      roomId: SafeIdSchema,
+      entityId: z.string().min(1),
       action: z.enum(['toggle', 'turn_on', 'turn_off']).optional(),
       forceLive: z.boolean().optional(),
     })
@@ -866,13 +1000,13 @@ app.post('/api/ha/toggle', async (req, reply) => {
   if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
   const room = store.getRoom(body.data.roomId);
   if (!room) return reply.code(404).send({ error: 'Room not found' });
-  await triggerHomeAssistantToggle(
+  const event = await triggerHomeAssistantToggle(
     room.room,
     body.data.entityId,
     body.data.action ?? 'toggle',
     Boolean(body.data.forceLive),
   );
-  return { events: store.listHaEvents(10) };
+  return { event, events: store.listHaEvents(10) };
 });
 
 app.get('/api/replays', async () => {
@@ -882,13 +1016,13 @@ app.get('/api/replays', async () => {
 app.post('/api/replays', async (req, reply) => {
   const body = z
     .object({
-      roomId: z.string(),
-      cameraId: z.string(),
-      frames: z.array(z.any()).min(1),
+      roomId: SafeIdSchema,
+      cameraId: SafeIdSchema,
+      frames: z.array(z.any()).min(1).max(3000),
     })
     .safeParse(req.body);
   if (!body.success) return reply.code(400).send({ error: body.error.flatten() });
-  const sessionId = `rec-${Date.now()}`;
+  const sessionId = `rec-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const summary = store.saveReplay(
     sessionId,
     body.data.roomId,
@@ -905,30 +1039,60 @@ app.get('/api/replays/:sessionId', async (req) => {
 
 // ---------------- Live Telemetry WebSocket ----------------
 
+const activeWsCleanups = new Set<() => void>();
+
 app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
-  const url = new URL(req.url, `http://${req.headers.host ?? 'localhost'}`);
+  const url = new URL(req.url, 'http://localhost');
   let roomId = url.searchParams.get('roomId') ?? 'living-room';
   let cameraId = url.searchParams.get('cameraId') ?? 'cam-sim-1';
   let inferenceEnabled = url.searchParams.get('inference') !== '0';
   let clapGated = url.searchParams.get('clapGated') === '1';
 
-  const sessionId = `ws-${Date.now()}`;
+  const sessionId = `ws-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
   const sessionStartUtc = new Date().toISOString();
   let lastTs = 0;
-  let lastToggleAt = 0;
   let stableEntity: string | null = null;
   let stableFrames = 0;
+  let closed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const cleanup = () => {
+    closed = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    activeWsCleanups.delete(cleanup);
+  };
+  activeWsCleanups.add(cleanup);
+
+  socket.on('close', cleanup);
+  socket.on('error', cleanup);
 
   socket.on('message', (raw: Buffer) => {
     try {
-      const msg = JSON.parse(raw.toString('utf8')) as {
-        roomId?: string;
-        cameraId?: string;
-        inferenceEnabled?: boolean;
-        clapGated?: boolean;
-      };
-      if (msg.roomId) roomId = msg.roomId;
-      if (msg.cameraId) cameraId = msg.cameraId;
+      const parsed = z
+        .object({
+          roomId: SafeIdSchema.optional(),
+          cameraId: SafeIdSchema.optional(),
+          inferenceEnabled: z.boolean().optional(),
+          clapGated: z.boolean().optional(),
+        })
+        .safeParse(JSON.parse(raw.toString('utf8')));
+      if (!parsed.success) return;
+      const msg = parsed.data;
+      if (msg.roomId && msg.roomId !== roomId) {
+        roomId = msg.roomId;
+        stableEntity = null;
+        stableFrames = 0;
+        lastTs = 0;
+      }
+      if (msg.cameraId && msg.cameraId !== cameraId) {
+        cameraId = msg.cameraId;
+        stableEntity = null;
+        stableFrames = 0;
+        lastTs = 0;
+      }
       if (typeof msg.inferenceEnabled === 'boolean') inferenceEnabled = msg.inferenceEnabled;
       if (typeof msg.clapGated === 'boolean') clapGated = msg.clapGated;
     } catch {
@@ -936,16 +1100,16 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
     }
   });
 
-  const timer = setInterval(async () => {
-    if (socket.readyState !== 1) return;
-    const roomEntry = store.getRoom(roomId);
-    if (!roomEntry) return;
-    const room = roomEntry.room;
-    const cam = room.cameras.find((c) => c.id === cameraId) ?? room.cameras[0];
-    if (!cam) return;
-    const cal = cam.calibrationId ? store.getCalibration(cam.calibrationId) : null;
-
+  const tick = async () => {
+    if (closed || socket.readyState !== 1) return;
     try {
+      const roomEntry = store.getRoom(roomId);
+      if (!roomEntry) return;
+      const room = roomEntry.room;
+      const cam = room.cameras.find((c) => c.id === cameraId) ?? room.cameras[0];
+      if (!cam) return;
+      const cal = cam.calibrationId ? store.getCalibration(cam.calibrationId) : null;
+
       const stepBody = JSON.stringify({
         cameraId: cam.id,
         roomId: room.roomId,
@@ -958,35 +1122,40 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
       let res = await visionFetch('/telemetry/step', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(2500),
         body: stepBody,
       });
       if (res.status === 404) {
         await syncCameraToVision(cam);
+        await syncRoomAudioConfig(room);
         res = await visionFetch('/telemetry/step', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
+          signal: AbortSignal.timeout(2500),
           body: stepBody,
         });
       }
-      if (!res.ok) return;
+      if (!res.ok || closed) return;
       const step = (await res.json()) as {
         imageLandmarks: Array<[number, number, number]> | null;
         hipRelativeLandmarks: Array<[number, number, number]> | null;
         roomSpaceLandmarks: Array<[number, number, number]> | null;
         poseConfidence: number | null;
-        localizationMethod: 'floor_anchor' | 'pnp_fallback' | 'simulated' | 'none';
+        localizationMethod: 'floor_anchor' | 'pnp_fallback' | 'center_fallback' | 'simulated' | 'none';
         pointingRay: { origin: [number, number, number]; direction: [number, number, number] } | null;
         activeClapCount?: number | null;
         frameSeq: number;
         timestampMonotonicMs: number;
       };
 
-      const samplingIntervalMs = lastTs > 0 ? Number((step.timestampMonotonicMs - lastTs).toFixed(1)) : null;
+      const deltaMs = lastTs > 0 ? step.timestampMonotonicMs - lastTs : null;
+      const samplingIntervalMs = deltaMs !== null && deltaMs >= 0 ? Number(deltaMs.toFixed(1)) : null;
       lastTs = step.timestampMonotonicMs;
 
       let candidateScores: TelemetryFrame['candidateScores'] = [];
       let selectedEntityId: string | null = null;
-      let triggerStatus: TelemetryFrame['triggerStatus'] = inferenceEnabled ? 'tracking' : 'idle';
+      let triggerStatus: TelemetryFrame['triggerStatus'] =
+        !inferenceEnabled || (clapGated && step.activeClapCount === null) ? 'idle' : 'tracking';
 
       if (step.pointingRay) {
         const selection = selectPointingTarget(
@@ -1012,24 +1181,26 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
         const targetLight = room.lights.find((l) => l.id === selection.selectedLightId);
         const requiredClaps = targetLight?.clapCountOverride ?? room.clapCount;
         const actionMode = targetLight?.actionOverride ?? room.clapAction;
-        const clapCountMatches =
-          !clapGated ||
-          step.activeClapCount === null ||
-          step.activeClapCount === undefined ||
-          step.activeClapCount === requiredClaps;
+        const clapCountMatches = !clapGated || step.activeClapCount === requiredClaps;
 
         if (selectedEntityId && clapCountMatches && stableFrames >= 8 && nowMs - prevGlobalToggle > 4000) {
           globalLastToggleAt.set(cooldownKey, nowMs);
-          lastToggleAt = nowMs;
           stableFrames = 0;
-          await triggerHomeAssistantToggle(room, selectedEntityId, actionMode);
+          // Consume clap window BEFORE awaiting HA so concurrent ticks/tabs cannot double-fire on one clap burst
           if (clapGated) {
             await visionFetch(`/cameras/${encodeURIComponent(cam.id)}/audio/consume`, {
               method: 'POST',
               signal: AbortSignal.timeout(1500),
             }).catch(() => {});
           }
-          triggerStatus = room.dryRun ? 'dry_run_toggled' : 'ha_toggled';
+          const evt = await triggerHomeAssistantToggle(room, selectedEntityId, actionMode);
+          if (evt.dryRun) {
+            triggerStatus = 'dry_run_toggled';
+          } else if (evt.status === 'sent') {
+            triggerStatus = 'ha_toggled';
+          } else {
+            triggerStatus = 'ha_error';
+          }
         }
       } else {
         stableEntity = null;
@@ -1058,16 +1229,37 @@ app.get('/ws/telemetry', { websocket: true }, (socket, req) => {
         triggerStatus,
       };
 
-      if (socket.readyState === 1) {
+      if (!closed && socket.readyState === 1 && socket.bufferedAmount < 256 * 1024) {
         socket.send(JSON.stringify(payload));
       }
     } catch {
       // Skip frame if vision worker is temporarily busy
+    } finally {
+      if (!closed && socket.readyState === 1) {
+        timer = setTimeout(() => void tick(), 150);
+      }
     }
-  }, 150);
+  };
 
-  socket.on('close', () => clearInterval(timer));
+  timer = setTimeout(() => void tick(), 50);
 });
+
+const shutdown = async () => {
+  for (const fn of activeWsCleanups) fn();
+  try {
+    await app.close();
+  } catch {
+    // ignore
+  }
+  try {
+    store.db.close();
+  } catch {
+    // ignore
+  }
+  process.exit(0);
+};
+process.on('SIGTERM', () => void shutdown());
+process.on('SIGINT', () => void shutdown());
 
 await app.listen({ port: PORT, host: HOST });
 console.log(`SmartLytze API listening on http://${HOST}:${PORT}`);
