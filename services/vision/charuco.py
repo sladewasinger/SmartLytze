@@ -276,6 +276,8 @@ def _solve_pnp_room_pose(
     room_dimensions: list[float],
     board_center: np.ndarray | None = None,
     board_normal: np.ndarray | None = None,
+    floor_bounds: list[float] | None = None,
+    wireframe_edges: list[list[list[float]]] | None = None,
 ) -> dict[str, Any]:
     K = np.array(camera_matrix, dtype=np.float64)
     dist = np.array(dist_coeffs, dtype=np.float64)
@@ -320,6 +322,10 @@ def _solve_pnp_room_pose(
 
     scored: list[tuple[float, np.ndarray, np.ndarray, float, np.ndarray]] = []
     L, W, H = room_dimensions
+    if floor_bounds and len(floor_bounds) >= 5:
+        min_x, min_y, max_x, max_y, max_h = [float(v) for v in floor_bounds[:5]]
+    else:
+        min_x, min_y, max_x, max_y, max_h = 0.0, 0.0, float(L), float(W), float(H)
 
     for rv, tv in candidates:
         R, _ = cv2.Rodrigues(rv)
@@ -332,13 +338,13 @@ def _solve_pnp_room_pose(
         reproj = float(cv2.norm(img_pts, projected, cv2.NORM_L2) / np.sqrt(len(obj_pts)))
 
         outside_penalty = 0.0
-        if cam_pos[2] < -0.2 or cam_pos[2] > H + 1.0:
+        if cam_pos[2] < -0.2 or cam_pos[2] > max_h + 1.5:
             outside_penalty += 50.0
-        if cam_pos[0] < -1.0 or cam_pos[0] > L + 1.0:
+        if cam_pos[0] < min_x - 1.5 or cam_pos[0] > max_x + 1.5:
             outside_penalty += 25.0
-        if cam_pos[1] < -1.0 or cam_pos[1] > W + 1.0:
+        if cam_pos[1] < min_y - 1.5 or cam_pos[1] > max_y + 1.5:
             outside_penalty += 25.0
-        # Penalize behind-the-wall mirror poses when board normal is known
+        # Penalize behind-the-wall mirror poses when board/wall normal is known
         if board_center is not None and board_normal is not None:
             if float(np.dot(cam_pos - board_center, board_normal)) <= 0.0:
                 outside_penalty += 200.0
@@ -357,19 +363,26 @@ def _solve_pnp_room_pose(
     vis = bgr.copy()
     rvec_best, _ = cv2.Rodrigues(R)
 
-    room_corners = np.array([
-        [0, 0, 0], [L, 0, 0], [L, W, 0], [0, W, 0],
-        [0, 0, H], [L, 0, H], [L, W, H], [0, W, H],
-    ], dtype=np.float64)
-    edges = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
-    ]
+    edges_3d: list[tuple[np.ndarray, np.ndarray]] = []
+    if wireframe_edges:
+        for edge in wireframe_edges:
+            if len(edge) == 2:
+                edges_3d.append((np.array(edge[0], dtype=np.float64), np.array(edge[1], dtype=np.float64)))
+    else:
+        room_corners = np.array([
+            [0, 0, 0], [L, 0, 0], [L, W, 0], [0, W, 0],
+            [0, 0, H], [L, 0, H], [L, W, H], [0, W, H],
+        ], dtype=np.float64)
+        box_edges = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ]
+        for a, b in box_edges:
+            edges_3d.append((room_corners[a], room_corners[b]))
+
     ts = np.linspace(0.0, 1.0, 24)
-    for a, b in edges:
-        pa = room_corners[a]
-        pb = room_corners[b]
+    for pa, pb in edges_3d:
         seg_3d = np.array([(1.0 - t) * pa + t * pb for t in ts], dtype=np.float64)
         cam_seg = (R @ seg_3d.T + t_vec.reshape(3, 1)).T
         z_c = cam_seg[:, 2]
@@ -446,12 +459,29 @@ def solve_extrinsics_from_points(
     camera_matrix: list[list[float]],
     dist_coeffs: list[float],
     room_dimensions: list[float],
+    floor_bounds: list[float] | None = None,
+    wireframe_edges: list[list[list[float]]] | None = None,
+    wall_center: list[float] | None = None,
+    wall_normal: list[float] | None = None,
 ) -> dict[str, Any]:
     if len(image_points_2d) < 4 or len(image_points_2d) != len(object_points_3d):
         raise ValueError("Need at least 4 matching 2D image points and 3D room points")
     obj_pts = np.array(object_points_3d, dtype=np.float64)
     img_pts = np.array(image_points_2d, dtype=np.float64).reshape(-1, 1, 2)
-    return _solve_pnp_room_pose(bgr, obj_pts, img_pts, camera_matrix, dist_coeffs, room_dimensions)
+    bc = np.array(wall_center, dtype=np.float64) if wall_center and len(wall_center) == 3 else None
+    bn = np.array(wall_normal, dtype=np.float64) if wall_normal and len(wall_normal) == 3 else None
+    return _solve_pnp_room_pose(
+        bgr,
+        obj_pts,
+        img_pts,
+        camera_matrix,
+        dist_coeffs,
+        room_dimensions,
+        board_center=bc,
+        board_normal=bn,
+        floor_bounds=floor_bounds,
+        wireframe_edges=wireframe_edges,
+    )
 
 
 def solve_extrinsics_from_board(
@@ -463,6 +493,8 @@ def solve_extrinsics_from_board(
     right_dir_room: list[float],
     up_dir_room: list[float],
     room_dimensions: list[float],
+    floor_bounds: list[float] | None = None,
+    wireframe_edges: list[list[list[float]]] | None = None,
 ) -> dict[str, Any]:
     det = detect_charuco_corners(bgr, spec, draw_overlay=False, include_preview=False)
     if det["cornerCount"] < 6 or not _has_non_collinear_corners(det["cornerIds"], spec.squares_x):
@@ -505,4 +537,6 @@ def solve_extrinsics_from_board(
         room_dimensions,
         board_center=board_center,
         board_normal=board_normal,
+        floor_bounds=floor_bounds,
+        wireframe_edges=wireframe_edges,
     )

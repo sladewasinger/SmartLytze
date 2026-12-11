@@ -3,16 +3,20 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import {
-  computeWallBoardGeometry,
+  clipRayToOpaqueWalls,
+  computeFloorBounds,
+  computeWallSegmentBoardGeometry,
+  formatDistance,
+  polygonAreaAndCentroid,
   roomToThreeJs,
   threeJsToRoom,
-  type BoardWallPlacement,
   type CalibrationProfile,
   type CharucoBoardSpec,
+  type FloorConfig,
   type LightFixture,
-  type RoomConfig,
   type TelemetryFrame,
   type Vec3,
+  type WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
 
 const POSE_CONNECTIONS: Array<[number, number]> = [
@@ -87,29 +91,31 @@ function disposeGroup(group: THREE.Group): void {
 }
 
 interface Props {
-  room: RoomConfig;
+  floor: FloorConfig;
   selectedLightId: string | null;
+  selectedWallId?: string | null;
   selectedCameraId?: string | null;
   onSelectLight: (id: string | null) => void;
   onMoveLight: (id: string, newCenter: Vec3) => void;
   onResizeLight: (id: string, patch: { radius?: number; size?: Vec3 }) => void;
   calibrations: CalibrationProfile[];
   boardSpec?: CharucoBoardSpec;
-  wallPlacement?: BoardWallPlacement;
+  wallRef?: WallSegmentCalibrationRef | null;
   showBoardPreview?: boolean;
   telemetry: TelemetryFrame | null;
 }
 
 export function RoomViewport3D({
-  room,
+  floor,
   selectedLightId,
+  selectedWallId,
   selectedCameraId,
   onSelectLight,
   onMoveLight,
   onResizeLight,
   calibrations,
   boardSpec,
-  wallPlacement,
+  wallRef,
   showBoardPreview,
   telemetry,
 }: Props) {
@@ -151,7 +157,17 @@ export function RoomViewport3D({
       0.05,
       100,
     );
-    camera.position.set(6.5, 4.6, 2.2);
+    const initialBounds = computeFloorBounds(
+      floor.walls,
+      floor.rooms,
+      floor.lights,
+      floor.defaultCeilingHeightM,
+    );
+    camera.position.set(
+      initialBounds.maxX + 2.2,
+      initialBounds.maxH + 2.6,
+      -initialBounds.minY + 2.0,
+    );
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -161,7 +177,7 @@ export function RoomViewport3D({
 
     const orbit = new OrbitControls(camera, renderer.domElement);
     orbit.enableDamping = true;
-    orbit.target.set(room.dimensions[0] / 2, room.dimensions[2] * 0.4, -room.dimensions[1] / 2);
+    orbit.target.set(initialBounds.centerX, initialBounds.maxH * 0.4, -initialBounds.centerY);
     controlsRef.current = orbit;
 
     const transform = new TransformControls(camera, renderer.domElement);
@@ -329,81 +345,122 @@ export function RoomViewport3D({
     }
   }, [gizmoMode]);
 
-  // Update Room Box & Floor Grid
+  // Update Floorplan Walls, Room Polygons & Grid
   useEffect(() => {
     const grp = roomGroupRef.current;
     disposeGroup(grp);
 
-    const [L, W, H] = room.dimensions;
-    const boxGeom = new THREE.BoxGeometry(L, H, W);
-    const edges = new THREE.EdgesGeometry(boxGeom);
-    boxGeom.dispose();
-    const wire = new THREE.LineSegments(
-      edges,
-      new THREE.LineBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.75 }),
+    const bounds = computeFloorBounds(
+      floor.walls,
+      floor.rooms,
+      floor.lights,
+      floor.defaultCeilingHeightM,
     );
-    wire.position.set(L / 2, H / 2, -W / 2);
-    grp.add(wire);
 
-    const floorGeom = new THREE.PlaneGeometry(L, W);
-    const floorMat = new THREE.MeshBasicMaterial({
-      color: '#111827',
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.85,
-    });
-    const floor = new THREE.Mesh(floorGeom, floorMat);
-    floor.rotation.x = -Math.PI / 2;
-    floor.position.set(L / 2, 0, -W / 2);
-    grp.add(floor);
-
-    const grid = new THREE.GridHelper(Math.max(L, W) * 1.2, 12, '#334155', '#1e293b');
-    grid.position.set(L / 2, 0.002, -W / 2);
+    const gridSpan = Math.max(bounds.widthX, bounds.depthY, 6) * 1.4;
+    const grid = new THREE.GridHelper(gridSpan, Math.max(12, Math.round(gridSpan * 2)), '#334155', '#1e293b');
+    grid.position.set(bounds.centerX, 0.001, -bounds.centerY);
     grp.add(grid);
 
+    // Tinted room floor polygons & name labels
+    for (const r of floor.rooms) {
+      if (r.polygon.length < 3) continue;
+      const shape = new THREE.Shape();
+      // Rotate X=-pi/2 maps shape (x, y) -> (x, 0, -y), matching roomToThreeJs!
+      shape.moveTo(r.polygon[0][0], r.polygon[0][1]);
+      for (let i = 1; i < r.polygon.length; i++) {
+        shape.lineTo(r.polygon[i][0], r.polygon[i][1]);
+      }
+      shape.closePath();
+      const geom = new THREE.ShapeGeometry(shape);
+      geom.rotateX(-Math.PI / 2);
+      const mesh = new THREE.Mesh(
+        geom,
+        new THREE.MeshBasicMaterial({
+          color: r.color,
+          transparent: true,
+          opacity: 0.16,
+          side: THREE.DoubleSide,
+        }),
+      );
+      mesh.position.y = 0.004;
+      grp.add(mesh);
+
+      const { centroid } = polygonAreaAndCentroid(r.polygon);
+      const lbl = makeTextSprite(r.name, r.color, 'rgba(11,15,23,0.82)', 1.15);
+      lbl.position.set(centroid[0], 0.18, -centroid[1]);
+      grp.add(lbl);
+    }
+
+    // Walls & Dividers
+    for (const w of floor.walls) {
+      const len = Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]);
+      if (len < 0.02) continue;
+      const isSel = w.id === selectedWallId;
+      if (w.kind === 'divider') {
+        const divPts = [
+          new THREE.Vector3(...roomToThreeJs([w.a[0], w.a[1], 0.015])),
+          new THREE.Vector3(...roomToThreeJs([w.b[0], w.b[1], 0.015])),
+        ];
+        const line = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(divPts),
+          new THREE.LineBasicMaterial({ color: isSel ? '#38bdf8' : '#a855f7', transparent: true, opacity: 0.85 }),
+        );
+        grp.add(line);
+        continue;
+      }
+
+      const h = w.heightM ?? floor.defaultCeilingHeightM;
+      const isOpaque = w.blocking === 'opaque';
+      const wireColor = isSel ? '#22c55e' : isOpaque ? '#f59e0b' : '#38bdf8';
+
+      const pA0 = new THREE.Vector3(...roomToThreeJs([w.a[0], w.a[1], 0]));
+      const pB0 = new THREE.Vector3(...roomToThreeJs([w.b[0], w.b[1], 0]));
+      const pA1 = new THREE.Vector3(...roomToThreeJs([w.a[0], w.a[1], h]));
+      const pB1 = new THREE.Vector3(...roomToThreeJs([w.b[0], w.b[1], h]));
+
+      const edgePts = [pA0, pB0, pA1, pB1, pA0, pA1, pB0, pB1];
+      grp.add(
+        new THREE.LineSegments(
+          new THREE.BufferGeometry().setFromPoints(edgePts),
+          new THREE.LineBasicMaterial({
+            color: wireColor,
+            transparent: true,
+            opacity: isOpaque || isSel ? 0.95 : 0.65,
+          }),
+        ),
+      );
+
+      // Translucent wall panel (stronger for opaque/blocking walls)
+      const mid = new THREE.Vector3((pA0.x + pB0.x) / 2, h / 2, (pA0.z + pB0.z) / 2);
+      const wallPlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(len, h),
+        new THREE.MeshBasicMaterial({
+          color: isSel ? '#22c55e' : isOpaque ? '#f59e0b' : '#38bdf8',
+          transparent: true,
+          opacity: isSel ? 0.24 : isOpaque ? 0.22 : 0.05,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      wallPlane.position.copy(mid);
+      wallPlane.rotation.y = -Math.atan2(pB0.z - pA0.z, pB0.x - pA0.x);
+      grp.add(wallPlane);
+    }
+
     const mkAxis = (dir: THREE.Vector3, color: string, len = 0.85) =>
-      new THREE.ArrowHelper(dir, new THREE.Vector3(0, 0.01, 0), len, color, 0.14, 0.07);
+      new THREE.ArrowHelper(dir, new THREE.Vector3(0, 0.015, 0), len, color, 0.14, 0.07);
     grp.add(mkAxis(new THREE.Vector3(1, 0, 0), '#ef4444'));
     grp.add(mkAxis(new THREE.Vector3(0, 0, -1), '#22c55e'));
     grp.add(mkAxis(new THREE.Vector3(0, 1, 0), '#3b82f6'));
-
-    // Color-coded axis & dimension labels right in the 3D scene
-    const xLabel = makeTextSprite(`X • Length (${L}m)`, '#f87171', 'rgba(11,15,23,0.88)', 1.25);
-    xLabel.position.set(L / 2, 0.16, 0.28);
-    grp.add(xLabel);
-
-    const yLabel = makeTextSprite(`Y • Width (${W}m)`, '#4ade80', 'rgba(11,15,23,0.88)', 1.25);
-    yLabel.position.set(-0.32, 0.16, -W / 2);
-    grp.add(yLabel);
-
-    const zLabel = makeTextSprite(`Z • Height (${H}m)`, '#60a5fa', 'rgba(11,15,23,0.88)', 1.25);
-    zLabel.position.set(-0.2, H * 0.62, 0.18);
-    grp.add(zLabel);
-
-    // Subtle North / South / West / East wall compass labels on floor edges
-    const northLbl = makeTextSprite('NORTH (Y max)', '#94a3b8', 'rgba(11,15,23,0.72)', 1.05);
-    northLbl.position.set(L / 2, 0.08, -W - 0.28);
-    grp.add(northLbl);
-
-    const southLbl = makeTextSprite('SOUTH (Y=0)', '#94a3b8', 'rgba(11,15,23,0.72)', 0.95);
-    southLbl.position.set(L / 2, 0.08, 0.62);
-    grp.add(southLbl);
-
-    const westLbl = makeTextSprite('WEST (X=0)', '#94a3b8', 'rgba(11,15,23,0.72)', 0.9);
-    westLbl.position.set(-0.62, 0.08, -W / 2);
-    grp.add(westLbl);
-
-    const eastLbl = makeTextSprite('EAST (X max)', '#94a3b8', 'rgba(11,15,23,0.72)', 0.95);
-    eastLbl.position.set(L + 0.35, 0.08, -W / 2);
-    grp.add(eastLbl);
-  }, [room.dimensions]);
+  }, [floor.walls, floor.rooms, floor.lights, floor.defaultCeilingHeightM, selectedWallId]);
 
   // Update Light Fixtures & TransformControls attachment
   useEffect(() => {
     const grp = lightsGroupRef.current;
     const transform = transformRef.current;
     const activeEntity = telemetry?.selectedEntityId ?? null;
-    const nextIds = new Set(room.lights.map((l) => l.id));
+    const nextIds = new Set(floor.lights.map((l) => l.id));
 
     for (const [id, mesh] of Array.from(lightMeshesRef.current.entries())) {
       if (!nextIds.has(id)) {
@@ -417,7 +474,7 @@ export function RoomViewport3D({
 
     let selectedMesh: THREE.Mesh | null = null;
 
-    for (const light of room.lights) {
+    for (const light of floor.lights) {
       const isSelected = light.id === selectedLightId;
       const isTargeted = activeEntity !== null && activeEntity === light.entityId;
       const radius = light.radius ?? 0.22;
@@ -493,7 +550,7 @@ export function RoomViewport3D({
         transform.detach();
       }
     }
-  }, [room.lights, selectedLightId, telemetry?.selectedEntityId, bakeTick]);
+  }, [floor.lights, selectedLightId, telemetry?.selectedEntityId, bakeTick]);
 
   // Render calibrated cameras + frustums
   useEffect(() => {
@@ -538,13 +595,20 @@ export function RoomViewport3D({
     }
   }, [calibrations]);
 
-  // Render ChArUco wall board preview
+  // Render ChArUco wall board preview on selected floorplan wall segment
   useEffect(() => {
     const grp = boardGroupRef.current;
     disposeGroup(grp);
-    if (!showBoardPreview || !boardSpec || !wallPlacement) return;
+    if (!showBoardPreview || !boardSpec || !wallRef) return;
+    const wall = floor.walls.find((w) => w.id === wallRef.wallId);
+    if (!wall) return;
 
-    const geom = computeWallBoardGeometry(room.dimensions, wallPlacement, boardSpec);
+    const geom = computeWallSegmentBoardGeometry(
+      wall,
+      floor.defaultCeilingHeightM,
+      wallRef,
+      boardSpec,
+    );
     const bl = new THREE.Vector3(...roomToThreeJs(geom.bottomLeft));
     const br = new THREE.Vector3(...roomToThreeJs(geom.bottomRight));
     const tr = new THREE.Vector3(...roomToThreeJs(geom.topRight));
@@ -567,9 +631,9 @@ export function RoomViewport3D({
     const normal = new THREE.Vector3(...roomToThreeJs(geom.normalIntoRoom)).normalize();
     plane.lookAt(center.clone().add(normal));
     grp.add(plane);
-  }, [room.dimensions, boardSpec, wallPlacement, showBoardPreview]);
+  }, [floor.walls, floor.defaultCeilingHeightM, boardSpec, wallRef, showBoardPreview]);
 
-  // Render live/replay skeleton & pointing ray
+  // Render live/replay skeleton & pointing ray (clipped at opaque walls)
   useEffect(() => {
     const grp = telemetryGroupRef.current;
     disposeGroup(grp);
@@ -601,9 +665,23 @@ export function RoomViewport3D({
     );
 
     if (telemetry.pointingRay) {
+      const bounds = computeFloorBounds(
+        floor.walls,
+        floor.rooms,
+        floor.lights,
+        floor.defaultCeilingHeightM,
+      );
+      const maxSpan = Math.max(5.0, Math.hypot(bounds.widthX, bounds.depthY) * 1.15);
+      const rayLen = clipRayToOpaqueWalls(
+        telemetry.pointingRay.origin,
+        telemetry.pointingRay.direction,
+        floor.walls,
+        floor.defaultCeilingHeightM,
+        maxSpan,
+      );
       const orig = new THREE.Vector3(...roomToThreeJs(telemetry.pointingRay.origin));
       const dir = new THREE.Vector3(...roomToThreeJs(telemetry.pointingRay.direction)).normalize();
-      const end = orig.clone().add(dir.clone().multiplyScalar(4.0));
+      const end = orig.clone().add(dir.clone().multiplyScalar(rayLen));
       grp.add(
         new THREE.Line(
           new THREE.BufferGeometry().setFromPoints([orig, end]),
@@ -613,8 +691,8 @@ export function RoomViewport3D({
         ),
       );
 
-      const coneLen = 3.2;
-      const halfAngleRad = (room.acceptanceHalfAngleDeg * Math.PI) / 180;
+      const coneLen = Math.min(3.8, rayLen);
+      const halfAngleRad = (floor.acceptanceHalfAngleDeg * Math.PI) / 180;
       const radius = Math.tan(halfAngleRad) * coneLen;
       const coneGeom = new THREE.ConeGeometry(radius, coneLen, 20, 1, true);
       coneGeom.translate(0, -coneLen / 2, 0);
@@ -632,21 +710,30 @@ export function RoomViewport3D({
       cone.lookAt(orig.clone().add(dir));
       grp.add(cone);
     }
-  }, [telemetry, room.acceptanceHalfAngleDeg]);
+  }, [telemetry, floor.acceptanceHalfAngleDeg, floor.walls, floor.rooms, floor.lights, floor.defaultCeilingHeightM]);
 
   const setViewPreset = (preset: 'orbit' | 'top' | 'camera') => {
     const cam = cameraRef.current;
     const orbit = controlsRef.current;
     if (!cam || !orbit) return;
-    const [L, W, H] = room.dimensions;
-    const center = new THREE.Vector3(L / 2, H * 0.4, -W / 2);
+    const bounds = computeFloorBounds(
+      floor.walls,
+      floor.rooms,
+      floor.lights,
+      floor.defaultCeilingHeightM,
+    );
+    const center = new THREE.Vector3(bounds.centerX, bounds.maxH * 0.4, -bounds.centerY);
 
     if (preset === 'orbit') {
-      cam.position.set(L + 2.0, H + 2.2, 1.8);
+      cam.position.set(bounds.maxX + 2.2, bounds.maxH + 2.6, -bounds.minY + 2.0);
       orbit.target.copy(center);
     } else if (preset === 'top') {
-      cam.position.set(L / 2, Math.max(L, W) * 1.45, -W / 2 + 0.01);
-      orbit.target.set(L / 2, 0, -W / 2);
+      cam.position.set(
+        bounds.centerX,
+        Math.max(bounds.widthX, bounds.depthY) * 1.45,
+        -bounds.centerY + 0.01,
+      );
+      orbit.target.set(bounds.centerX, 0, -bounds.centerY);
     } else {
       const cal =
         (selectedCameraId
@@ -663,7 +750,13 @@ export function RoomViewport3D({
   };
 
   const selectedLight: LightFixture | null =
-    room.lights.find((l) => l.id === selectedLightId) ?? null;
+    floor.lights.find((l) => l.id === selectedLightId) ?? null;
+  const floorBounds = computeFloorBounds(
+    floor.walls,
+    floor.rooms,
+    floor.lights,
+    floor.defaultCeilingHeightM,
+  );
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative' }}>
@@ -671,7 +764,8 @@ export function RoomViewport3D({
       <div className="viewport-overlay">
         <div className="row">
           <span className="pill">
-            Room: {room.dimensions[0]}m × {room.dimensions[1]}m × {room.dimensions[2]}m
+            {floor.name}: {formatDistance(floorBounds.widthX, floor.units)} ×{' '}
+            {formatDistance(floorBounds.depthY, floor.units)} ({floor.rooms.length} rooms)
           </span>
           {telemetry?.selectedEntityId && (
             <span className="pill ok">Aiming at: {telemetry.selectedEntityId}</span>

@@ -404,6 +404,88 @@ input:focus, select:focus, textarea:focus {
   color: var(--text);
 }
 
+.viewport-mode-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 9px;
+  background: rgba(18, 24, 38, 0.92);
+  border: 1px solid var(--border);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.blueprint-toolbar {
+  position: absolute;
+  top: 54px;
+  left: 12px;
+  z-index: 12;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+}
+
+.blueprint-toolbar .btn {
+  padding: 6px 10px;
+  font-size: 12px;
+  background: rgba(18, 24, 38, 0.92);
+}
+
+.blueprint-toolbar .btn.primary {
+  background: #0284c7;
+}
+
+.blueprint-subbar {
+  position: absolute;
+  top: 96px;
+  left: 12px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(18, 24, 38, 0.94);
+  border: 1px solid var(--border);
+}
+
+.blueprint-backdrop-card {
+  position: absolute;
+  top: 96px;
+  right: 12px;
+  width: 280px;
+  z-index: 14;
+  background: rgba(18, 24, 38, 0.96);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+
+.blueprint-bottom-controls {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 9;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  pointer-events: none;
+}
+
+.blueprint-bottom-controls > * {
+  pointer-events: auto;
+}
+
 @media (max-width: 900px) {
   .app-shell {
     height: auto;

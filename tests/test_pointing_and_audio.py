@@ -333,3 +333,62 @@ def test_furniture_and_upside_down_false_positives_are_rejected():
     tiny[23] = [496.0, 430.0, 0.80]
     tiny[24] = [504.0, 430.0, 0.80]
     assert _is_plausible_human_pose(tiny, 1920, 1080) is False
+
+
+def test_clap_snr_and_extend_window_and_floor_bounds():
+    det = ThreeClapDetector(ClapConfig(sample_rate=16000, chunk_samples=320))
+    rng = np.random.default_rng(99)
+    t = 0.0
+    for _ in range(25):
+        det.process_pcm(rng.normal(0.0, 0.008, size=320).astype(np.float32), t)
+        t += 0.02
+
+    for _ in range(3):
+        det.process_pcm(rng.normal(0.0, 0.30, size=320).astype(np.float32), t)
+        t += 0.02
+        for _ in range(12):
+            det.process_pcm(rng.normal(0.0, 0.008, size=320).astype(np.float32), t)
+            t += 0.02
+
+    st = det.status(t)
+    assert st["inferenceActive"] is True
+    assert st["lastTriggerSnr"] > 10.0
+
+    # Extend window for rolling multi-point mode
+    assert det.extend_window(6.0, t + 2.0) is True
+    assert det.is_inference_active(t + 7.5) is True
+
+    # floor_anchor_localize accepts adjacent-room coords (e.g., x=7.0, y=2.0 inside floor_bounds [0, 0, 9.0, 4.0, 2.5])
+    import cv2
+
+    cam_pos = np.array([4.5, 0.2, 2.1])
+    target = np.array([7.0, 2.0, 1.0])
+    R, t_vec = look_at_room_to_camera(cam_pos, target)
+    K, dist = default_sim_intrinsics(1280, 720)
+    cam_rel = np.zeros((33, 3), dtype=np.float64)
+    cam_rel[0] = [0.0, -0.70, -0.15]
+    cam_rel[11] = [0.18, -0.45, 0.0]
+    cam_rel[12] = [-0.18, -0.45, 0.0]
+    cam_rel[27] = [0.14, 0.90, 0.0]
+    cam_rel[28] = [-0.14, 0.90, 0.0]
+    cam_rel[29] = [0.14, 0.96, 0.05]
+    cam_rel[30] = [-0.14, 0.96, 0.05]
+    cam_rel[31] = [0.14, 0.98, -0.14]
+    cam_rel[32] = [-0.14, 0.98, -0.14]
+
+    rvec, _ = cv2.Rodrigues(R)
+    true_room_pts = (R.T @ cam_rel.T).T + np.array([7.0, 2.0, 0.98])
+    proj, _ = cv2.projectPoints(true_room_pts, rvec, t_vec, K, dist)
+    img_lms = [[float(x), float(y), 0.95] for x, y in proj.reshape(-1, 2)]
+
+    room_lms, method = floor_anchor_localize(
+        img_lms,
+        cam_rel.tolist(),
+        K.tolist(),
+        dist.tolist(),
+        R.tolist(),
+        t_vec.tolist(),
+        floor_bounds=[0.0, 0.0, 9.0, 4.0, 2.5],
+    )
+    assert method == "floor_anchor"
+    assert 6.3 <= room_lms[0][0] <= 7.7

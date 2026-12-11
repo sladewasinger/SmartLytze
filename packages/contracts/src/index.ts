@@ -7,6 +7,12 @@ export const SafeIdSchema = z
 export const Vec3Schema = z.tuple([z.number(), z.number(), z.number()]);
 export type Vec3 = z.infer<typeof Vec3Schema>;
 
+export const Vec2Schema = z.tuple([z.number(), z.number()]);
+export type Vec2 = z.infer<typeof Vec2Schema>;
+
+export const DisplayUnitsSchema = z.enum(['m', 'ft']);
+export type DisplayUnits = z.infer<typeof DisplayUnitsSchema>;
+
 export const PositiveVec3Schema = z.tuple([
   z.number().positive(),
   z.number().positive(),
@@ -32,6 +38,45 @@ export const LightFixtureSchema = z.object({
   clapCountOverride: z.number().int().min(2).max(5).nullable().default(null),
 });
 export type LightFixture = z.infer<typeof LightFixtureSchema>;
+
+export const WallKindSchema = z.enum(['wall', 'divider']);
+export type WallKind = z.infer<typeof WallKindSchema>;
+
+export const WallBlockingSchema = z.enum(['pass_through', 'opaque']);
+export type WallBlocking = z.infer<typeof WallBlockingSchema>;
+
+export const WallSegmentSchema = z.object({
+  id: SafeIdSchema,
+  a: Vec2Schema,
+  b: Vec2Schema,
+  kind: WallKindSchema.default('wall'),
+  blocking: WallBlockingSchema.default('pass_through'),
+  heightM: z.number().min(0.5).max(10).nullable().default(null),
+  label: z.string().max(64).optional(),
+});
+export type WallSegment = z.infer<typeof WallSegmentSchema>;
+
+export const RoomRegionSchema = z.object({
+  id: SafeIdSchema,
+  name: z.string().min(1),
+  polygon: z.array(Vec2Schema).min(3),
+  color: z.string().default('#38bdf8'),
+  ceilingHeightM: z.number().min(1.0).max(10).nullable().default(null),
+  autoDetected: z.boolean().default(true),
+});
+export type RoomRegion = z.infer<typeof RoomRegionSchema>;
+
+export const BlueprintBackdropSchema = z.object({
+  filename: z.string().min(1),
+  imageWidthPx: z.number().int().positive(),
+  imageHeightPx: z.number().int().positive(),
+  metersPerPixel: z.number().positive(),
+  originM: Vec2Schema.default([0, 0]),
+  rotationDeg: z.number().default(0),
+  opacity: z.number().min(0).max(1).default(0.45),
+  visible: z.boolean().default(true),
+});
+export type BlueprintBackdrop = z.infer<typeof BlueprintBackdropSchema>;
 
 export const CameraSourceTypeSchema = z.enum(['rtsp', 'simulated', 'webcam']);
 export type CameraSourceType = z.infer<typeof CameraSourceTypeSchema>;
@@ -73,6 +118,33 @@ export const RoomConfigSchema = z.object({
 });
 export type RoomConfig = z.infer<typeof RoomConfigSchema>;
 
+export const FloorConfigSchema = z.object({
+  schemaVersion: z.literal(2).default(2),
+  floorId: SafeIdSchema,
+  name: z.string().min(1),
+  units: DisplayUnitsSchema.default('m'),
+  axes: z.literal('right-handed-z-up').default('right-handed-z-up'),
+  defaultCeilingHeightM: z.number().min(1.1).max(10).default(2.5),
+  walls: z.array(WallSegmentSchema).default([]),
+  rooms: z.array(RoomRegionSchema).default([]),
+  backdrop: BlueprintBackdropSchema.nullable().default(null),
+  cameras: z.array(CameraConfigSchema).default([]),
+  lights: z.array(LightFixtureSchema).default([]),
+  acceptanceHalfAngleDeg: z.number().min(2).max(45).default(12),
+  clapCount: z.number().int().min(2).max(5).default(3),
+  listenWindowSec: z.number().min(2).max(15).default(5),
+  clapAction: LightActionModeSchema.default('toggle'),
+  multiPointMode: z.boolean().default(false),
+  multiPointExtendSec: z.number().min(1).max(10).default(3.5),
+  minElbowAngleDeg: z.number().min(0).max(170).default(35),
+  minForearmPitchDeg: z.number().min(-75).max(45).default(-35),
+  minForearmLengthM: z.number().min(0.01).max(0.3).default(0.06),
+  minArmVisibility: z.number().min(0.05).max(0.8).default(0.2),
+  dwellFrames: z.number().int().min(1).max(12).default(4),
+  dryRun: z.boolean().default(true),
+});
+export type FloorConfig = z.infer<typeof FloorConfigSchema>;
+
 export const ArucoDictionarySchema = z.enum([
   'DICT_4X4_50',
   'DICT_4X4_100',
@@ -95,6 +167,22 @@ export const CharucoBoardSpecSchema = z
   });
 export type CharucoBoardSpec = z.infer<typeof CharucoBoardSpecSchema>;
 
+export const LensProfileSchema = z.object({
+  lensProfileId: SafeIdSchema,
+  name: z.string().min(1),
+  imageWidth: z.number().int().positive(),
+  imageHeight: z.number().int().positive(),
+  cameraMatrix: z.array(z.array(z.number()).length(3)).length(3),
+  distCoeffs: z.array(z.number()),
+  distortionModel: z.string().default('plumb_bob'),
+  intrinsicsRmsErrorPx: z.number().nonnegative(),
+  intrinsicsSampleCount: z.number().int().nonnegative(),
+  boardSpec: CharucoBoardSpecSchema,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type LensProfile = z.infer<typeof LensProfileSchema>;
+
 export const WallIdSchema = z.enum([
   'south_y0',
   'north_ymax',
@@ -114,10 +202,20 @@ export const BoardWallPlacementSchema = z.object({
 });
 export type BoardWallPlacement = z.infer<typeof BoardWallPlacementSchema>;
 
+export const WallSegmentCalibrationRefSchema = z.object({
+  wallId: SafeIdSchema,
+  flipSide: z.boolean().default(false),
+  horizontalFromCornerM: z.number().min(0).default(0.5),
+  heightAboveFloorM: z.number().min(0).default(1.0),
+  wallOffsetM: z.number().min(0).max(20).default(0.005),
+});
+export type WallSegmentCalibrationRef = z.infer<typeof WallSegmentCalibrationRefSchema>;
+
 export const CalibrationProfileSchema = z.object({
   calibrationId: SafeIdSchema,
   cameraId: SafeIdSchema,
   roomId: SafeIdSchema,
+  lensProfileId: SafeIdSchema.nullable().default(null),
   version: z.number().int().min(1).default(1),
   imageWidth: z.number().int().positive(),
   imageHeight: z.number().int().positive(),
@@ -129,16 +227,17 @@ export const CalibrationProfileSchema = z.object({
   boardSpec: CharucoBoardSpecSchema,
   extrinsics: z
     .object({
-      wallPlacement: BoardWallPlacementSchema,
-      /** 3x3 rotation matrix transforming room coordinates into OpenCV camera coordinates (X right, Y down, Z forward). */
+      wallPlacement: BoardWallPlacementSchema.optional(),
+      wallRef: WallSegmentCalibrationRefSchema.optional(),
+      /** 3x3 rotation matrix transforming room/floor coordinates into OpenCV camera coordinates (X right, Y down, Z forward). */
       roomToCameraR: z.array(z.array(z.number()).length(3)).length(3),
-      /** 3-vector translation transforming room coordinates into OpenCV camera coordinates. */
+      /** 3-vector translation transforming room/floor coordinates into OpenCV camera coordinates. */
       roomToCameraT: Vec3Schema,
-      /** Camera optical center in room coordinates (meters, Z-up). */
+      /** Camera optical center in floor coordinates (meters, Z-up). */
       cameraPositionRoom: Vec3Schema,
-      /** Unit forward view direction in room coordinates. */
+      /** Unit forward view direction in floor coordinates. */
       cameraForwardRoom: Vec3Schema,
-      /** Unit up direction of camera sensor in room coordinates. */
+      /** Unit up direction of camera sensor in floor coordinates. */
       cameraUpRoom: Vec3Schema,
       reprojectionErrorPx: z.number().nonnegative(),
       verifiedAt: z.string(),
@@ -160,6 +259,7 @@ export const PointingCandidateScoreSchema = z.object({
   rayHit: z.boolean(),
   withinCone: z.boolean(),
   score: z.number(),
+  occludedByWall: z.boolean().optional(),
 });
 export type PointingCandidateScore = z.infer<typeof PointingCandidateScoreSchema>;
 
@@ -177,7 +277,9 @@ export type ArmDiagnostic = z.infer<typeof ArmDiagnosticSchema>;
 export const TelemetryFrameSchema = z.object({
   sessionId: z.string(),
   roomId: z.string(),
+  floorId: z.string().optional(),
   cameraId: z.string(),
+  activeCameraId: z.string().optional(),
   configVersion: z.number().int(),
   calibrationVersion: z.number().int().nullable(),
   timestampMonotonicMs: z.number(),
@@ -215,6 +317,10 @@ export const TelemetryFrameSchema = z.object({
     'ha_toggled',
     'ha_error',
   ]),
+  multiPointActive: z.boolean().optional(),
+  sessionToggledEntities: z.array(z.string()).optional(),
+  listenRemainingSec: z.number().optional(),
+  arbitrationStatus: z.string().nullable().optional(),
 });
 export type TelemetryFrame = z.infer<typeof TelemetryFrameSchema>;
 
@@ -418,8 +524,9 @@ export interface PointingSelectionResult {
 }
 
 /**
- * Evaluates a pointing ray against all enabled room light fixtures.
- * Rejects fixtures behind the wrist (dot <= 0) and outside the acceptance half-angle.
+ * Evaluates a pointing ray against all enabled room/floor light fixtures.
+ * Rejects fixtures behind the wrist (dot <= 0), outside the acceptance half-angle,
+ * or blocked by an opaque wall segment when floor walls are provided.
  */
 export function selectPointingTarget(
   origin: Vec3,
@@ -427,6 +534,8 @@ export function selectPointingTarget(
   lights: LightFixture[],
   acceptanceHalfAngleDeg = 12,
   ambiguityMarginDeg = 3.0,
+  walls?: WallSegment[],
+  defaultCeilingHeightM = 2.5,
 ): PointingSelectionResult {
   if (!isFiniteVec3(origin) || !isFiniteVec3(directionRaw)) {
     return { selectedLightId: null, selectedEntityId: null, status: 'no_target', candidates: [] };
@@ -456,6 +565,11 @@ export function selectPointingTarget(
     if (cosAngle <= 0) continue; // Reject targets behind the wrist
 
     const angleDeg = (Math.acos(cosAngle) * 180) / Math.PI;
+    const occludedByWall =
+      walls && walls.length > 0
+        ? segmentIntersectsOpaqueWall(origin, light.center, walls, defaultCeilingHeightM)
+        : false;
+
     let rayHit = false;
     let angularRadiusDeg = 0;
 
@@ -472,11 +586,11 @@ export function selectPointingTarget(
         light.center[1] - closest[1],
         light.center[2] - closest[2],
       );
-      rayHit = perpDist <= effectiveRadius;
+      rayHit = !occludedByWall && perpDist <= effectiveRadius;
       angularRadiusDeg = (Math.atan2(effectiveRadius, dist) * 180) / Math.PI;
     } else {
       const boxSize: Vec3 = light.size ?? [0.4, 0.4, 0.2];
-      rayHit = rayIntersectsAabb(origin, dir, light.center, boxSize);
+      rayHit = !occludedByWall && rayIntersectsAabb(origin, dir, light.center, boxSize);
       // Approximate projected half-extent perpendicular to the viewing direction
       const projHalfExtent =
         0.5 *
@@ -488,7 +602,7 @@ export function selectPointingTarget(
       angularRadiusDeg = (Math.atan2(Math.max(projHalfExtent, 0.02), dist) * 180) / Math.PI;
     }
 
-    const withinCone = angleDeg <= acceptanceHalfAngleDeg + angularRadiusDeg || rayHit;
+    const withinCone = !occludedByWall && (angleDeg <= acceptanceHalfAngleDeg + angularRadiusDeg || rayHit);
     const effectiveConeDeg = Math.max(acceptanceHalfAngleDeg + angularRadiusDeg, 1);
     const score = withinCone ? Math.max(0, 1 - angleDeg / effectiveConeDeg) : 0;
 
@@ -500,6 +614,7 @@ export function selectPointingTarget(
       rayHit,
       withinCone,
       score: Number(score.toFixed(4)),
+      ...(occludedByWall ? { occludedByWall: true } : {}),
     });
   }
 
@@ -543,4 +658,776 @@ export function selectPointingTarget(
     status: 'selected',
     candidates,
   };
+}
+
+// ============================================================================
+// Floorplan Wall-Segment Geometry, Occlusion, Auto-Room Detection & Units
+// ============================================================================
+
+export interface WallSegmentBasis {
+  left2d: Vec2;
+  right2d: Vec2;
+  lengthM: number;
+  heightM: number;
+  rightDir: Vec3;
+  upDir: Vec3;
+  normalIntoRoom: Vec3;
+}
+
+/**
+ * Computes orthonormal basis for an arbitrary 2D floorplan wall segment.
+ * Uses right-hand rule matching charuco.py (boardNormal = rightDir × upDir):
+ * - flipSide=false: a -> b is left -> right; normal points to the right of a->b.
+ * - flipSide=true:  b -> a is left -> right; normal points to the opposite side.
+ */
+export function computeWallSegmentBasis(
+  wall: Pick<WallSegment, 'a' | 'b' | 'heightM'>,
+  defaultHeightM: number,
+  flipSide = false,
+): WallSegmentBasis {
+  const dx = wall.b[0] - wall.a[0];
+  const dy = wall.b[1] - wall.a[1];
+  const lengthM = Math.hypot(dx, dy);
+  if (lengthM < 1e-4) {
+    throw new Error('Wall segment is too short (< 0.1mm)');
+  }
+  const tx = dx / lengthM;
+  const ty = dy / lengthM;
+  const heightM = wall.heightM ?? defaultHeightM;
+  const upDir: Vec3 = [0, 0, 1];
+
+  if (!flipSide) {
+    return {
+      left2d: [wall.a[0], wall.a[1]],
+      right2d: [wall.b[0], wall.b[1]],
+      lengthM,
+      heightM,
+      rightDir: [tx, ty, 0],
+      upDir,
+      normalIntoRoom: [ty, -tx, 0],
+    };
+  }
+  return {
+    left2d: [wall.b[0], wall.b[1]],
+    right2d: [wall.a[0], wall.a[1]],
+    lengthM,
+    heightM,
+    rightDir: [-tx, -ty, 0],
+    upDir,
+    normalIntoRoom: [-ty, tx, 0],
+  };
+}
+
+/**
+ * Returns the 4 3D corners of any floorplan wall segment as viewed from the active side:
+ * [Top-Left, Top-Right, Bottom-Right, Bottom-Left].
+ */
+export function getWallSegmentCorners3d(
+  wall: Pick<WallSegment, 'a' | 'b' | 'heightM'>,
+  defaultHeightM: number,
+  flipSide = false,
+): [Vec3, Vec3, Vec3, Vec3] {
+  const { left2d, right2d, heightM } = computeWallSegmentBasis(wall, defaultHeightM, flipSide);
+  const r6 = (n: number): number => Math.round(n * 1e6) / 1e6;
+  return [
+    [r6(left2d[0]), r6(left2d[1]), r6(heightM)],
+    [r6(right2d[0]), r6(right2d[1]), r6(heightM)],
+    [r6(right2d[0]), r6(right2d[1]), 0],
+    [r6(left2d[0]), r6(left2d[1]), 0],
+  ];
+}
+
+/**
+ * Computes exact 3D ChArUco board coordinates mounted on an arbitrary floorplan wall segment.
+ */
+export function computeWallSegmentBoardGeometry(
+  wall: Pick<WallSegment, 'a' | 'b' | 'heightM'>,
+  defaultHeightM: number,
+  ref: WallSegmentCalibrationRef,
+  board: CharucoBoardSpec,
+): BoardGeometryRoom {
+  const { left2d, rightDir, upDir, normalIntoRoom } = computeWallSegmentBasis(
+    wall,
+    defaultHeightM,
+    ref.flipSide,
+  );
+  const widthM = board.squaresX * board.squareLengthM;
+  const heightM = board.squaresY * board.squareLengthM;
+  const h = ref.horizontalFromCornerM;
+  const z0 = ref.heightAboveFloorM;
+  const d = ref.wallOffsetM;
+
+  const r6 = (n: number): number => Math.round(n * 1e6) / 1e6;
+  const bottomLeft: Vec3 = [
+    r6(left2d[0] + rightDir[0] * h + normalIntoRoom[0] * d),
+    r6(left2d[1] + rightDir[1] * h + normalIntoRoom[1] * d),
+    r6(z0),
+  ];
+  const bottomRight: Vec3 = [
+    r6(bottomLeft[0] + rightDir[0] * widthM),
+    r6(bottomLeft[1] + rightDir[1] * widthM),
+    r6(bottomLeft[2]),
+  ];
+  const topLeft: Vec3 = [bottomLeft[0], bottomLeft[1], r6(bottomLeft[2] + heightM)];
+  const topRight: Vec3 = [bottomRight[0], bottomRight[1], r6(bottomRight[2] + heightM)];
+  const center: Vec3 = [
+    r6((bottomLeft[0] + topRight[0]) / 2),
+    r6((bottomLeft[1] + topRight[1]) / 2),
+    r6((bottomLeft[2] + topRight[2]) / 2),
+  ];
+
+  return {
+    bottomLeft,
+    bottomRight,
+    topRight,
+    topLeft,
+    center,
+    rightDir: [r6(rightDir[0]), r6(rightDir[1]), r6(rightDir[2])],
+    upDir,
+    normalIntoRoom: [r6(normalIntoRoom[0]), r6(normalIntoRoom[1]), r6(normalIntoRoom[2])],
+    widthM,
+    heightM,
+  };
+}
+
+export interface FloorBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  maxH: number;
+  widthX: number;
+  depthY: number;
+  centerX: number;
+  centerY: number;
+}
+
+export function computeFloorBounds(
+  walls: WallSegment[],
+  rooms: RoomRegion[],
+  lights: LightFixture[],
+  defaultCeilingHeightM = 2.5,
+): FloorBounds {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxH = defaultCeilingHeightM;
+
+  const pushPt = (x: number, y: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  };
+
+  for (const w of walls) {
+    pushPt(w.a[0], w.a[1]);
+    pushPt(w.b[0], w.b[1]);
+    if (w.heightM && w.heightM > maxH) maxH = w.heightM;
+  }
+  for (const r of rooms) {
+    for (const pt of r.polygon) pushPt(pt[0], pt[1]);
+    if (r.ceilingHeightM && r.ceilingHeightM > maxH) maxH = r.ceilingHeightM;
+  }
+  for (const l of lights) {
+    pushPt(l.center[0], l.center[1]);
+    if (l.center[2] + 0.2 > maxH) maxH = l.center[2] + 0.2;
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return {
+      minX: 0,
+      minY: 0,
+      maxX: 4.8,
+      maxY: 3.9,
+      maxH: defaultCeilingHeightM,
+      widthX: 4.8,
+      depthY: 3.9,
+      centerX: 2.4,
+      centerY: 1.95,
+    };
+  }
+
+  const widthX = Math.max(0.5, maxX - minX);
+  const depthY = Math.max(0.5, maxY - minY);
+  return {
+    minX,
+    minY,
+    maxX: minX + widthX,
+    maxY: minY + depthY,
+    maxH,
+    widthX,
+    depthY,
+    centerX: minX + widthX / 2,
+    centerY: minY + depthY / 2,
+  };
+}
+
+export function computeFloorWireframeEdges(
+  walls: WallSegment[],
+  defaultCeilingHeightM = 2.5,
+): Array<[Vec3, Vec3]> {
+  const edges: Array<[Vec3, Vec3]> = [];
+  for (const w of walls) {
+    if (w.kind !== 'wall') continue;
+    const h = w.heightM ?? defaultCeilingHeightM;
+    const a0: Vec3 = [w.a[0], w.a[1], 0];
+    const b0: Vec3 = [w.b[0], w.b[1], 0];
+    const a1: Vec3 = [w.a[0], w.a[1], h];
+    const b1: Vec3 = [w.b[0], w.b[1], h];
+    edges.push([a0, b0], [a1, b1], [a0, a1], [b0, b1]);
+  }
+  return edges;
+}
+
+/**
+ * Checks if the 3D line segment origin -> target intersects any opaque wall quad (0 <= z <= wallHeight).
+ */
+export function segmentIntersectsOpaqueWall(
+  origin: Vec3,
+  target: Vec3,
+  walls: WallSegment[],
+  defaultCeilingHeightM = 2.5,
+): boolean {
+  const rdx = target[0] - origin[0];
+  const rdy = target[1] - origin[1];
+  const rdz = target[2] - origin[2];
+
+  for (const w of walls) {
+    if (w.kind !== 'wall' || w.blocking !== 'opaque') continue;
+    const wdx = w.b[0] - w.a[0];
+    const wdy = w.b[1] - w.a[1];
+    const denom = rdx * wdy - rdy * wdx;
+    if (Math.abs(denom) < 1e-9) continue;
+
+    const qpx = w.a[0] - origin[0];
+    const qpy = w.a[1] - origin[1];
+    const t = (qpx * wdy - qpy * wdx) / denom;
+    const u = (qpx * rdy - qpy * rdx) / denom;
+
+    if (t > 1e-4 && t < 1 - 1e-4 && u >= -1e-4 && u <= 1 + 1e-4) {
+      const zHit = origin[2] + t * rdz;
+      const wallH = w.heightM ?? defaultCeilingHeightM;
+      if (zHit >= -0.05 && zHit <= wallH + 0.05) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Clips a 3D ray (origin + dir * maxDist) against the nearest opaque wall, returning the hit distance
+ * or maxDist if unobstructed. Useful for rendering pointing rays in 2D and 3D views.
+ */
+export function clipRayToOpaqueWalls(
+  origin: Vec3,
+  directionRaw: Vec3,
+  walls: WallSegment[],
+  defaultCeilingHeightM = 2.5,
+  maxDist = 12.0,
+): number {
+  const dir = normalize(directionRaw);
+  if (dir[0] === 0 && dir[1] === 0 && dir[2] === 0) return maxDist;
+  let bestT = maxDist;
+
+  for (const w of walls) {
+    if (w.kind !== 'wall' || w.blocking !== 'opaque') continue;
+    const wdx = w.b[0] - w.a[0];
+    const wdy = w.b[1] - w.a[1];
+    const denom = dir[0] * wdy - dir[1] * wdx;
+    if (Math.abs(denom) < 1e-9) continue;
+
+    const qpx = w.a[0] - origin[0];
+    const qpy = w.a[1] - origin[1];
+    const t = (qpx * wdy - qpy * wdx) / denom;
+    const u = (qpx * dir[1] - qpy * dir[0]) / denom;
+
+    if (t > 0.05 && t < bestT && u >= -1e-4 && u <= 1 + 1e-4) {
+      const zHit = origin[2] + t * dir[2];
+      const wallH = w.heightM ?? defaultCeilingHeightM;
+      if (zHit >= -0.05 && zHit <= wallH + 0.05) {
+        bestT = t;
+      }
+    }
+  }
+  return bestT;
+}
+
+export function pointInPolygon2d(pt: Vec2, polygon: Vec2[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i][0];
+    const yi = polygon[i][1];
+    const xj = polygon[j][0];
+    const yj = polygon[j][1];
+    const intersect =
+      yi > pt[1] !== yj > pt[1] &&
+      pt[0] < ((xj - xi) * (pt[1] - yi)) / (yj - yi || 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+export function polygonAreaAndCentroid(polygon: Vec2[]): {
+  signedArea: number;
+  area: number;
+  centroid: Vec2;
+} {
+  let a2 = 0;
+  let cx = 0;
+  let cy = 0;
+  const n = polygon.length;
+  for (let i = 0; i < n; i++) {
+    const [x0, y0] = polygon[i];
+    const [x1, y1] = polygon[(i + 1) % n];
+    const cross = x0 * y1 - x1 * y0;
+    a2 += cross;
+    cx += (x0 + x1) * cross;
+    cy += (y0 + y1) * cross;
+  }
+  const signedArea = a2 * 0.5;
+  if (Math.abs(signedArea) < 1e-7) {
+    const avgX = polygon.reduce((s, p) => s + p[0], 0) / Math.max(1, n);
+    const avgY = polygon.reduce((s, p) => s + p[1], 0) / Math.max(1, n);
+    return { signedArea: 0, area: 0, centroid: [avgX, avgY] };
+  }
+  return {
+    signedArea,
+    area: Math.abs(signedArea),
+    centroid: [cx / (6 * signedArea), cy / (6 * signedArea)],
+  };
+}
+
+export function findRoomForPoint(pt: Vec2, rooms: RoomRegion[]): RoomRegion | null {
+  let best: RoomRegion | null = null;
+  let bestArea = Infinity;
+  for (const r of rooms) {
+    if (pointInPolygon2d(pt, r.polygon)) {
+      const { area } = polygonAreaAndCentroid(r.polygon);
+      if (area < bestArea) {
+        bestArea = area;
+        best = r;
+      }
+    }
+  }
+  return best;
+}
+
+const ROOM_PALETTE = [
+  '#38bdf8',
+  '#22c55e',
+  '#a855f7',
+  '#f59e0b',
+  '#ec4899',
+  '#14b8a6',
+  '#6366f1',
+  '#f97316',
+];
+
+/**
+ * Automatically detects enclosed room polygons from wall + divider segments using planar half-edge
+ * face extraction. Snaps close endpoints, splits T-junctions & crossings, prunes dangling spurs,
+ * and preserves names/colors/ceiling overrides of matching existing rooms.
+ */
+export function detectEnclosedRooms(
+  walls: WallSegment[],
+  existingRooms: RoomRegion[] = [],
+): RoomRegion[] {
+  const validSegs = walls.filter((w) => Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]) >= 0.05);
+  if (validSegs.length < 3) {
+    return existingRooms.filter((r) => !r.autoDetected);
+  }
+
+  // 1. Cluster/snap vertices within 0.06m
+  const vertices: Vec2[] = [];
+  const snapDist = 0.06;
+  const getOrAddVertex = (pt: Vec2): number => {
+    for (let i = 0; i < vertices.length; i++) {
+      if (Math.hypot(vertices[i][0] - pt[0], vertices[i][1] - pt[1]) <= snapDist) {
+        return i;
+      }
+    }
+    vertices.push([Number(pt[0].toFixed(4)), Number(pt[1].toFixed(4))]);
+    return vertices.length - 1;
+  };
+
+  interface RawSeg {
+    aIdx: number;
+    bIdx: number;
+    a: Vec2;
+    b: Vec2;
+    tSplits: number[];
+  }
+
+  const segs: RawSeg[] = validSegs.map((w) => {
+    const aIdx = getOrAddVertex(w.a);
+    const bIdx = getOrAddVertex(w.b);
+    return {
+      aIdx,
+      bIdx,
+      a: vertices[aIdx],
+      b: vertices[bIdx],
+      tSplits: [0, 1],
+    };
+  });
+
+  // 2. Split at T-junctions (existing vertex lying on segment interior) & segment-segment crossings
+  const epsOnSeg = 0.035;
+  for (let sIdx = 0; sIdx < segs.length; sIdx++) {
+    const seg = segs[sIdx];
+    if (seg.aIdx === seg.bIdx) continue;
+    const dx = seg.b[0] - seg.a[0];
+    const dy = seg.b[1] - seg.a[1];
+    const lenSq = dx * dx + dy * dy;
+    const len = Math.sqrt(lenSq);
+    if (len < 0.05) continue;
+
+    for (let vIdx = 0; vIdx < vertices.length; vIdx++) {
+      if (vIdx === seg.aIdx || vIdx === seg.bIdx) continue;
+      const v = vertices[vIdx];
+      const t = ((v[0] - seg.a[0]) * dx + (v[1] - seg.a[1]) * dy) / lenSq;
+      if (t <= epsOnSeg / len || t >= 1 - epsOnSeg / len) continue;
+      const px = seg.a[0] + t * dx;
+      const py = seg.a[1] + t * dy;
+      if (Math.hypot(v[0] - px, v[1] - py) <= epsOnSeg) {
+        seg.tSplits.push(t);
+      }
+    }
+  }
+
+  for (let i = 0; i < segs.length; i++) {
+    const s1 = segs[i];
+    if (s1.aIdx === s1.bIdx) continue;
+    const dx1 = s1.b[0] - s1.a[0];
+    const dy1 = s1.b[1] - s1.a[1];
+    const len1 = Math.hypot(dx1, dy1);
+    if (len1 < 0.05) continue;
+
+    for (let j = i + 1; j < segs.length; j++) {
+      const s2 = segs[j];
+      if (s2.aIdx === s2.bIdx) continue;
+      const dx2 = s2.b[0] - s2.a[0];
+      const dy2 = s2.b[1] - s2.a[1];
+      const len2 = Math.hypot(dx2, dy2);
+      if (len2 < 0.05) continue;
+
+      const denom = dx1 * dy2 - dy1 * dx2;
+      if (Math.abs(denom) < 1e-7) continue;
+
+      const qpx = s2.a[0] - s1.a[0];
+      const qpy = s2.a[1] - s1.a[1];
+      const t1 = (qpx * dy2 - qpy * dx2) / denom;
+      const t2 = (qpx * dy1 - qpy * dx1) / denom;
+
+      const margin1 = epsOnSeg / len1;
+      const margin2 = epsOnSeg / len2;
+      if (t1 > margin1 && t1 < 1 - margin1 && t2 > margin2 && t2 < 1 - margin2) {
+        const ix = s1.a[0] + t1 * dx1;
+        const iy = s1.a[1] + t1 * dy1;
+        getOrAddVertex([ix, iy]);
+        s1.tSplits.push(t1);
+        s2.tSplits.push(t2);
+      }
+    }
+  }
+
+  // 3. Build unique undirected edge set
+  const adj = new Map<number, Set<number>>();
+  const addEdge = (u: number, v: number) => {
+    if (u === v) return;
+    if (!adj.has(u)) adj.set(u, new Set());
+    if (!adj.has(v)) adj.set(v, new Set());
+    adj.get(u)!.add(v);
+    adj.get(v)!.add(u);
+  };
+
+  for (const seg of segs) {
+    if (seg.aIdx === seg.bIdx) continue;
+    const sortedT = [...seg.tSplits].sort((a, b) => a - b);
+    const chain: number[] = [];
+    for (const t of sortedT) {
+      const pt: Vec2 = [
+        seg.a[0] + t * (seg.b[0] - seg.a[0]),
+        seg.a[1] + t * (seg.b[1] - seg.a[1]),
+      ];
+      const vid = t === 0 ? seg.aIdx : t === 1 ? seg.bIdx : getOrAddVertex(pt);
+      if (chain.length === 0 || chain[chain.length - 1] !== vid) {
+        chain.push(vid);
+      }
+    }
+    for (let k = 0; k < chain.length - 1; k++) {
+      addEdge(chain[k], chain[k + 1]);
+    }
+  }
+
+  // 4. Prune degree <= 1 dangling spurs iteratively
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [v, nbrs] of Array.from(adj.entries())) {
+      if (nbrs.size <= 1) {
+        for (const n of nbrs) {
+          adj.get(n)?.delete(v);
+        }
+        adj.delete(v);
+        changed = true;
+      }
+    }
+  }
+
+  // 5. Build CCW-sorted half-edges per vertex & walk minimal faces
+  const outgoing = new Map<number, number[]>();
+  for (const [u, nbrs] of adj.entries()) {
+    const sorted = Array.from(nbrs).sort((a, b) => {
+      const angA = Math.atan2(vertices[a][1] - vertices[u][1], vertices[a][0] - vertices[u][0]);
+      const angB = Math.atan2(vertices[b][1] - vertices[u][1], vertices[b][0] - vertices[u][0]);
+      return angA - angB;
+    });
+    outgoing.set(u, sorted);
+  }
+
+  const visitedHalfEdges = new Set<string>();
+  const detectedPolys: Vec2[][] = [];
+
+  for (const [u0, nbrs] of outgoing.entries()) {
+    for (const v0 of nbrs) {
+      const startKey = `${u0}->${v0}`;
+      if (visitedHalfEdges.has(startKey)) continue;
+
+      const cycleVerts: number[] = [];
+      let u = u0;
+      let v = v0;
+      let steps = 0;
+      let closed = false;
+
+      while (steps < 500) {
+        steps += 1;
+        const key = `${u}->${v}`;
+        if (visitedHalfEdges.has(key)) {
+          closed = u === u0 && v === v0;
+          break;
+        }
+        visitedHalfEdges.add(key);
+        cycleVerts.push(u);
+
+        const vNbrs = outgoing.get(v);
+        if (!vNbrs || vNbrs.length === 0) break;
+        const revIdx = vNbrs.indexOf(u);
+        if (revIdx === -1) break;
+        // Sharpest clockwise turn from v->u traces the minimal CCW interior face
+        const nextIdx = (revIdx - 1 + vNbrs.length) % vNbrs.length;
+        const nextV = vNbrs[nextIdx];
+        u = v;
+        v = nextV;
+        if (u === u0 && v === v0) {
+          closed = true;
+          break;
+        }
+      }
+
+      if (closed && cycleVerts.length >= 3) {
+        const poly = cycleVerts.map((idx) => [
+          Number(vertices[idx][0].toFixed(3)),
+          Number(vertices[idx][1].toFixed(3)),
+        ] as Vec2);
+        const { signedArea } = polygonAreaAndCentroid(poly);
+        if (signedArea > 0.25) {
+          detectedPolys.push(poly);
+        }
+      }
+    }
+  }
+
+  // 6. Match against existing rooms so names, colors & ceiling overrides persist across wall edits
+  const manualRooms = existingRooms.filter((r) => !r.autoDetected);
+  const autoExisting = existingRooms.filter((r) => r.autoDetected);
+  const usedExisting = new Set<string>();
+  const existingStats = autoExisting.map((r) => ({
+    room: r,
+    ...polygonAreaAndCentroid(r.polygon),
+  }));
+
+  const matched: RoomRegion[] = detectedPolys.map((poly, idx) => {
+    const { centroid } = polygonAreaAndCentroid(poly);
+    let match = existingStats.find(
+      (ex) => !usedExisting.has(ex.room.id) && pointInPolygon2d(ex.centroid, poly),
+    );
+    if (!match) {
+      let bestDist = 1.25;
+      for (const ex of existingStats) {
+        if (usedExisting.has(ex.room.id)) continue;
+        const d = Math.hypot(ex.centroid[0] - centroid[0], ex.centroid[1] - centroid[1]);
+        if (d < bestDist) {
+          bestDist = d;
+          match = ex;
+        }
+      }
+    }
+    if (match) {
+      usedExisting.add(match.room.id);
+      return {
+        id: match.room.id,
+        name: match.room.name,
+        polygon: poly,
+        color: match.room.color,
+        ceilingHeightM: match.room.ceilingHeightM,
+        autoDetected: true,
+      };
+    }
+    return {
+      id: `room-auto-${idx + 1}`,
+      name: `Room ${idx + 1}`,
+      polygon: poly,
+      color: ROOM_PALETTE[idx % ROOM_PALETTE.length],
+      ceilingHeightM: null,
+      autoDetected: true,
+    };
+  });
+
+  // Deduplicate room IDs cleanly if an index collides with a preserved room ID
+  const seenIds = new Set<string>(manualRooms.map((r) => r.id));
+  for (let i = 0; i < matched.length; i++) {
+    let cid = matched[i].id;
+    let suffix = 1;
+    while (seenIds.has(cid)) {
+      cid = `room-auto-${i + 1}-${suffix++}`;
+    }
+    seenIds.add(cid);
+    matched[i] = { ...matched[i], id: cid };
+  }
+
+  return [...matched, ...manualRooms];
+}
+
+// ============================================================================
+// Units Formatting & Sample Open-Concept Floor
+// ============================================================================
+
+export const METERS_PER_FOOT = 0.3048;
+
+export function metersToFeet(meters: number): number {
+  return meters / METERS_PER_FOOT;
+}
+
+export function feetToMeters(feet: number): number {
+  return feet * METERS_PER_FOOT;
+}
+
+export function formatDistance(meters: number, units: DisplayUnits): string {
+  if (!Number.isFinite(meters)) return '0';
+  if (units === 'm') {
+    return `${meters.toFixed(2)}m`;
+  }
+  const totalInches = Math.round((meters / METERS_PER_FOOT) * 12);
+  const sign = totalInches < 0 ? '-' : '';
+  const absIn = Math.abs(totalInches);
+  const ft = Math.floor(absIn / 12);
+  const inches = absIn % 12;
+  return inches === 0 ? `${sign}${ft}'` : `${sign}${ft}' ${inches}"`;
+}
+
+export function formatArea(sqMeters: number, units: DisplayUnits): string {
+  if (units === 'm') {
+    return `${sqMeters.toFixed(1)} m²`;
+  }
+  const sqFt = sqMeters / (METERS_PER_FOOT * METERS_PER_FOOT);
+  return `${sqFt.toFixed(0)} sq ft`;
+}
+
+export function createSampleMainFloor(): FloorConfig {
+  const walls: WallSegment[] = [
+    // Living Room (0..4.8 x 0..3.9) + Kitchen (4.8..8.2 x 0..3.9) with 2.4m openway
+    { id: 'w-south-main', a: [0, 0], b: [8.2, 0], kind: 'wall', blocking: 'pass_through', heightM: null },
+    { id: 'w-east-kitchen', a: [8.2, 0], b: [8.2, 3.9], kind: 'wall', blocking: 'pass_through', heightM: null },
+    { id: 'w-north-main', a: [8.2, 3.9], b: [0, 3.9], kind: 'wall', blocking: 'pass_through', heightM: null },
+    { id: 'w-west-living', a: [0, 3.9], b: [0, 0], kind: 'wall', blocking: 'pass_through', heightM: null },
+    // Short stub wall + invisible room divider across the 2.4m wide openway at x=4.8
+    { id: 'w-stub-south', a: [4.8, 0], b: [4.8, 0.75], kind: 'wall', blocking: 'opaque', heightM: null },
+    { id: 'w-open-divider', a: [4.8, 0.75], b: [4.8, 3.15], kind: 'divider', blocking: 'pass_through', heightM: null },
+    { id: 'w-stub-north', a: [4.8, 3.15], b: [4.8, 3.9], kind: 'wall', blocking: 'opaque', heightM: null },
+  ];
+
+  const detected = detectEnclosedRooms(walls, [
+    {
+      id: 'room-living',
+      name: 'Living Room',
+      polygon: [
+        [0, 0],
+        [4.8, 0],
+        [4.8, 3.9],
+        [0, 3.9],
+      ],
+      color: '#38bdf8',
+      ceilingHeightM: null,
+      autoDetected: true,
+    },
+    {
+      id: 'room-kitchen',
+      name: 'Kitchen',
+      polygon: [
+        [4.8, 0],
+        [8.2, 0],
+        [8.2, 3.9],
+        [4.8, 3.9],
+      ],
+      color: '#22c55e',
+      ceilingHeightM: null,
+      autoDetected: true,
+    },
+  ]);
+
+  return FloorConfigSchema.parse({
+    schemaVersion: 2,
+    floorId: 'main-floor',
+    name: 'Main Floor',
+    units: 'm',
+    axes: 'right-handed-z-up',
+    defaultCeilingHeightM: 2.5,
+    walls,
+    rooms: detected,
+    cameras: [
+      {
+        id: 'cam-sim-1',
+        name: 'Simulated Test Camera',
+        sourceType: 'simulated',
+        streamSecretRef: 'main-floor:cam-sim-1',
+        hasSecret: true,
+        calibrationId: null,
+        audioTriggerEnabled: false,
+        enabled: true,
+      },
+    ],
+    lights: [
+      {
+        id: 'ceiling-living',
+        name: 'Living Room Ceiling',
+        entityId: 'light.living_room_main',
+        shape: 'sphere',
+        center: [2.4, 1.95, 2.42],
+        radius: 0.25,
+        enabled: true,
+      },
+      {
+        id: 'floor-lamp',
+        name: 'Corner Floor Lamp',
+        entityId: 'light.living_room_corner_lamp',
+        shape: 'box',
+        center: [0.45, 3.45, 1.45],
+        size: [0.35, 0.35, 0.45],
+        enabled: true,
+      },
+      {
+        id: 'kitchen-island',
+        name: 'Kitchen Island Pendant',
+        entityId: 'light.kitchen_island',
+        shape: 'sphere',
+        center: [6.5, 1.95, 2.25],
+        radius: 0.24,
+        enabled: true,
+      },
+    ],
+  });
 }

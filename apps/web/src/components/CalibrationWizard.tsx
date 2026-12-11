@@ -1,13 +1,19 @@
 import { useEffect, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { Camera, Download, RefreshCw, Sparkles, Upload } from 'lucide-react';
 import type {
-  BoardWallPlacement,
   CalibrationProfile,
   CharucoBoardSpec,
-  RoomConfig,
-  WallId,
+  FloorConfig,
+  LensProfile,
+  WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
-import { computeWallBoardGeometry } from '@smartlytze/contracts';
+import {
+  computeFloorBounds,
+  computeWallSegmentBasis,
+  computeWallSegmentBoardGeometry,
+  findRoomForPoint,
+  formatDistance,
+} from '@smartlytze/contracts';
 import { NumberInput } from './NumberInput';
 
 /**
@@ -103,13 +109,13 @@ interface DetectedSample {
 }
 
 interface Props {
-  room: RoomConfig;
+  floor: FloorConfig;
   selectedCameraId: string | null;
   calibrations: CalibrationProfile[];
   boardSpec: CharucoBoardSpec;
   onChangeBoardSpec: (spec: CharucoBoardSpec) => void;
-  wallPlacement: BoardWallPlacement;
-  onChangeWallPlacement: (placement: BoardWallPlacement) => void;
+  wallRef: WallSegmentCalibrationRef | null;
+  onChangeWallRef: (ref: WallSegmentCalibrationRef) => void;
   onCalibrationsUpdated: () => void;
 }
 
@@ -121,21 +127,36 @@ const DEFAULT_WALL_QUAD: Array<[number, number]> = [
 ];
 
 export function CalibrationWizard({
-  room,
+  floor,
   selectedCameraId,
   calibrations,
   boardSpec,
   onChangeBoardSpec,
-  wallPlacement,
-  onChangeWallPlacement,
+  wallRef,
+  onChangeWallRef,
   onCalibrationsUpdated,
 }: Props) {
-  const activeCam = room.cameras.find((c) => c.id === selectedCameraId) ?? room.cameras[0];
+  const activeCam = floor.cameras.find((c) => c.id === selectedCameraId) ?? floor.cameras[0];
   const activeCal = calibrations.find((c) => c.cameraId === activeCam?.id) ?? null;
   const effectiveCalId = activeCal?.calibrationId ?? (activeCam ? `cal-${activeCam.id}` : null);
+  const physicalWalls = floor.walls.filter((w) => w.kind === 'wall');
+  const activeWallRef: WallSegmentCalibrationRef = wallRef &&
+    physicalWalls.some((w) => w.id === wallRef.wallId)
+    ? wallRef
+    : {
+        wallId: physicalWalls[0]?.id ?? 'w-1',
+        flipSide: false,
+        horizontalFromCornerM: 0.5,
+        heightAboveFloorM: 1.0,
+        wallOffsetM: 0.005,
+      };
+  const selectedWall = physicalWalls.find((w) => w.id === activeWallRef.wallId) ?? null;
 
   const [samples, setSamples] = useState<DetectedSample[]>([]);
   const [sampleErrors, setSampleErrors] = useState<Record<number, number>>({});
+  const [lensProfiles, setLensProfiles] = useState<LensProfile[]>([]);
+  const [selectedLensProfileId, setSelectedLensProfileId] = useState<string>('');
+  const [newLensName, setNewLensName] = useState('Wyze Cam v3 1080p');
   const [extMethod, setExtMethod] = useState<'corners' | 'board'>('corners');
   const [snapUrl, setSnapUrl] = useState<string | null>(null);
   const [snapError, setSnapError] = useState(false);
@@ -154,10 +175,30 @@ export function CalibrationWizard({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const wallPlacementRef = useRef(wallPlacement);
-  wallPlacementRef.current = wallPlacement;
-  const onChangeWallPlacementRef = useRef(onChangeWallPlacement);
-  onChangeWallPlacementRef.current = onChangeWallPlacement;
+  const wallRefState = useRef(activeWallRef);
+  wallRefState.current = activeWallRef;
+  const onChangeWallRefCurrent = useRef(onChangeWallRef);
+  onChangeWallRefCurrent.current = onChangeWallRef;
+
+  const loadLensProfiles = async () => {
+    try {
+      const res = await fetch('/api/lens-profiles');
+      if (res.ok) {
+        const data = await res.json();
+        const profiles = (data.profiles as LensProfile[]) ?? [];
+        setLensProfiles(profiles);
+        if (profiles.length > 0 && !profiles.some((p) => p.lensProfileId === selectedLensProfileId)) {
+          setSelectedLensProfileId(profiles[0].lensProfileId);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void loadLensProfiles();
+  }, []);
 
   useEffect(() => {
     if (!lightboxImage) return;
@@ -214,10 +255,14 @@ export function CalibrationWizard({
         ) {
           setWallQuad(assets.extrinsicsMeta.wallQuad);
         }
-        if (assets.extrinsicsMeta?.wall && assets.extrinsicsMeta.wall !== wallPlacementRef.current.wall) {
-          onChangeWallPlacementRef.current({
-            ...wallPlacementRef.current,
-            wall: assets.extrinsicsMeta.wall,
+        if (
+          assets.extrinsicsMeta?.wallId &&
+          assets.extrinsicsMeta.wallId !== wallRefState.current.wallId
+        ) {
+          onChangeWallRefCurrent.current({
+            ...wallRefState.current,
+            wallId: assets.extrinsicsMeta.wallId,
+            flipSide: Boolean(assets.extrinsicsMeta.flipSide),
           });
         }
         if (assets.extrinsicsMeta?.method === 'corners' || assets.extrinsicsMeta?.method === 'board') {
@@ -241,6 +286,12 @@ export function CalibrationWizard({
     setError(null);
     setMessage(null);
     try {
+      const bounds = computeFloorBounds(
+        floor.walls,
+        floor.rooms,
+        floor.lights,
+        floor.defaultCeilingHeightM,
+      );
       if (activeCam.sourceType === 'simulated') {
         await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
           method: 'POST',
@@ -248,7 +299,7 @@ export function CalibrationWizard({
           body: JSON.stringify({
             mode: 'charuco_intrinsics',
             sampleIndex: samples.length,
-            roomDimensions: room.dimensions,
+            roomDimensions: [bounds.widthX, bounds.depthY, bounds.maxH],
             boardSpec,
           }),
         });
@@ -369,7 +420,7 @@ export function CalibrationWizard({
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          roomId: room.roomId,
+          floorId: floor.floorId,
           cameraId: activeCam.id,
           boardSpec,
           imageWidth: samples[0].imageWidth,
@@ -406,37 +457,103 @@ export function CalibrationWizard({
     }
   };
 
-  const handleSolveExtrinsics = async (uploadedB64?: string) => {
-    if (!activeCam || !activeCal) return;
+  const handleApplyLensProfile = async () => {
+    if (!activeCam || !selectedLensProfileId) return;
     setBusy(true);
     setError(null);
     setMessage(null);
     try {
-      const geom = computeWallBoardGeometry(room.dimensions, wallPlacement, boardSpec);
+      const res = await fetch('/api/calibration/intrinsics/apply-lens-profile', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          floorId: floor.floorId,
+          cameraId: activeCam.id,
+          lensProfileId: selectedLensProfileId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail ?? data.error ?? 'Failed to apply lens profile');
+      onCalibrationsUpdated();
+      setMessage('Applied saved lens profile! Now run Step 3 (Locate Camera) on this floor.');
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveAsLensProfile = async () => {
+    if (!activeCal || !newLensName.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/lens-profiles', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: newLensName.trim(),
+          calibrationId: activeCal.calibrationId,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail ?? data.error ?? 'Failed to save lens profile');
+      await loadLensProfiles();
+      setSelectedLensProfileId(data.profile.lensProfileId);
+      setMessage(`Saved reusable lens profile "${data.profile.name}".`);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSolveExtrinsics = async (uploadedB64?: string) => {
+    if (!activeCam || !activeCal || !selectedWall) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const bounds = computeFloorBounds(
+        floor.walls,
+        floor.rooms,
+        floor.lights,
+        floor.defaultCeilingHeightM,
+      );
+      const geom = computeWallSegmentBoardGeometry(
+        selectedWall,
+        floor.defaultCeilingHeightM,
+        activeWallRef,
+        boardSpec,
+      );
       if (activeCam.sourceType === 'simulated' && !uploadedB64) {
         await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             mode: 'charuco_extrinsics',
-            roomDimensions: room.dimensions,
+            roomDimensions: [bounds.widthX, bounds.depthY, bounds.maxH],
             boardSpec,
             boardTopLeftRoom: geom.topLeft,
             rightDirRoom: geom.rightDir,
             upDirRoom: geom.upDir,
-            simCamPos: [0.45, 0.35, Math.min(room.dimensions[2] - 0.25, 2.25)],
+            simCamPos: [
+              bounds.minX + 0.45,
+              bounds.minY + 0.35,
+              Math.min(floor.defaultCeilingHeightM - 0.25, 2.25),
+            ],
           }),
         });
       }
 
-      const res = await fetch('/api/calibration/extrinsics/solve', {
+      const res = await fetch('/api/calibration/extrinsics/solve-wall-board', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          roomId: room.roomId,
+          floorId: floor.floorId,
           cameraId: activeCam.id,
           calibrationId: activeCal.calibrationId,
-          wallPlacement,
+          wallRef: activeWallRef,
           boardSpec,
           imageB64: uploadedB64,
         }),
@@ -452,7 +569,10 @@ export function CalibrationWizard({
         await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ mode: 'room_walkthrough', roomDimensions: room.dimensions }),
+          body: JSON.stringify({
+            mode: 'room_walkthrough',
+            roomDimensions: [bounds.widthX, bounds.depthY, bounds.maxH],
+          }),
         });
       }
     } catch (err) {
@@ -518,7 +638,7 @@ export function CalibrationWizard({
   };
 
   const handleSolveFromWallCorners = async () => {
-    if (!activeCam || !activeCal) return;
+    if (!activeCam || !activeCal || !selectedWall) return;
     setBusy(true);
     setError(null);
     setMessage(null);
@@ -529,14 +649,15 @@ export function CalibrationWizard({
         Number((nx * fullW).toFixed(2)),
         Number((ny * fullH).toFixed(2)),
       ]);
-      const res = await fetch('/api/calibration/extrinsics/solve-points', {
+      const res = await fetch('/api/calibration/extrinsics/solve-wall-points', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          roomId: room.roomId,
+          floorId: floor.floorId,
           cameraId: activeCam.id,
           calibrationId: activeCal.calibrationId,
-          wall: wallPlacement.wall,
+          wallId: activeWallRef.wallId,
+          flipSide: activeWallRef.flipSide,
           imagePoints2d,
         }),
       });
@@ -698,9 +819,36 @@ export function CalibrationWizard({
           )}
         </div>
         <div className="muted">
-          Hold the pattern at different angles across the camera view and capture 15+ snapshots
-          (minimum 3 to test), then click Solve Lens.
+          Reuse a saved lens profile from an identical camera (e.g. another Wyze Cam v3), or
+          capture 15+ ChArUco snapshots (minimum 3) and click Solve Lens.
         </div>
+
+        {lensProfiles.length > 0 && (
+          <div className="card" style={{ background: 'var(--panel-alt)', padding: 10 }}>
+            <div style={{ fontWeight: 600, fontSize: 12 }}>Reuse Saved Lens Profile (Skip ChArUco)</div>
+            <div className="row" style={{ flexWrap: 'nowrap' }}>
+              <select
+                value={selectedLensProfileId}
+                onChange={(e) => setSelectedLensProfileId(e.target.value)}
+                style={{ flex: 1, minWidth: 0 }}
+              >
+                {lensProfiles.map((lp) => (
+                  <option key={lp.lensProfileId} value={lp.lensProfileId}>
+                    {lp.name} ({lp.imageWidth}×{lp.imageHeight} • {lp.intrinsicsRmsErrorPx}px)
+                  </option>
+                ))}
+              </select>
+              <button
+                className="btn primary"
+                style={{ flexShrink: 0 }}
+                disabled={busy || !selectedLensProfileId}
+                onClick={() => void handleApplyLensProfile()}
+              >
+                Apply to Camera
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="row">
           <button className="btn primary" disabled={busy} onClick={() => void captureIntrinsicsSample()}>
@@ -785,12 +933,30 @@ export function CalibrationWizard({
         )}
 
         {activeCal && (
-          <details>
-            <summary className="details-summary">Technical Lens Details (RMS {activeCal.intrinsicsRmsErrorPx}px)</summary>
-            <div className="mono muted" style={{ marginTop: 6, wordBreak: 'break-all' }}>
-              K = [{activeCal.cameraMatrix.map((r) => `[${r.map((v) => v.toFixed(1)).join(', ')}]`).join(', ')}]
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="row" style={{ flexWrap: 'nowrap' }}>
+              <input
+                value={newLensName}
+                onChange={(e) => setNewLensName(e.target.value)}
+                placeholder="Lens profile name (e.g. Wyze Cam v3)"
+                style={{ flex: 1, minWidth: 0 }}
+              />
+              <button
+                className="btn"
+                style={{ flexShrink: 0 }}
+                disabled={busy || !newLensName.trim()}
+                onClick={() => void handleSaveAsLensProfile()}
+              >
+                Save Lens Profile
+              </button>
             </div>
-          </details>
+            <details>
+              <summary className="details-summary">Technical Lens Details (RMS {activeCal.intrinsicsRmsErrorPx}px)</summary>
+              <div className="mono muted" style={{ marginTop: 6, wordBreak: 'break-all' }}>
+                K = [{activeCal.cameraMatrix.map((r) => `[${r.map((v) => v.toFixed(1)).join(', ')}]`).join(', ')}]
+              </div>
+            </details>
+          </div>
         )}
       </div>
 
@@ -821,20 +987,56 @@ export function CalibrationWizard({
           </button>
         </div>
 
-        <label className="field">
-          Which Wall Are You Looking At?
-          <select
-            value={wallPlacement.wall}
-            onChange={(e) =>
-              onChangeWallPlacement({ ...wallPlacement, wall: e.target.value as WallId })
+        <div className="row" style={{ alignItems: 'flex-end' }}>
+          <label className="field" style={{ flex: 1, minWidth: 180 }}>
+            Calibration Wall (or click any wall in the 2D Blueprint)
+            <select
+              value={activeWallRef.wallId}
+              onChange={(e) =>
+                onChangeWallRef({
+                  ...activeWallRef,
+                  wallId: e.target.value,
+                })
+              }
+            >
+              {physicalWalls.length === 0 && <option value="">No walls on floorplan yet</option>}
+              {physicalWalls.map((w, idx) => {
+                const len = Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]);
+                const basis = computeWallSegmentBasis(
+                  w,
+                  floor.defaultCeilingHeightM,
+                  activeWallRef.wallId === w.id ? activeWallRef.flipSide : false,
+                );
+                const mid: [number, number] = [
+                  (w.a[0] + w.b[0]) / 2 + basis.normalIntoRoom[0] * 0.2,
+                  (w.a[1] + w.b[1]) / 2 + basis.normalIntoRoom[1] * 0.2,
+                ];
+                const room = findRoomForPoint(mid, floor.rooms);
+                return (
+                  <option key={w.id} value={w.id}>
+                    {w.label || `Wall ${idx + 1}`} ({formatDistance(len, floor.units)}
+                    {room ? ` • facing ${room.name}` : ''})
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="btn"
+            style={{ flexShrink: 0 }}
+            disabled={!selectedWall}
+            onClick={() =>
+              onChangeWallRef({
+                ...activeWallRef,
+                flipSide: !activeWallRef.flipSide,
+              })
             }
+            title="Flip which side of the wall faces the camera (green arrow on 2D Blueprint)"
           >
-            <option value="north_ymax">North Wall (Opposite Camera • Y = {room.dimensions[1]}m)</option>
-            <option value="south_y0">South Wall (Y = 0m)</option>
-            <option value="west_x0">West Wall (Left • X = 0m)</option>
-            <option value="east_xmax">East Wall (Right • X = {room.dimensions[0]}m)</option>
-          </select>
-        </label>
+            Flip Side {activeWallRef.flipSide ? '(B→A)' : '(A→B)'}
+          </button>
+        </div>
 
         {extMethod === 'corners' ? (
           <>
@@ -965,9 +1167,9 @@ export function CalibrationWizard({
                   min={0}
                   max={20}
                   decimals={3}
-                  value={wallPlacement.horizontalFromCornerM}
+                  value={activeWallRef.horizontalFromCornerM}
                   onChange={(val) =>
-                    onChangeWallPlacement({ ...wallPlacement, horizontalFromCornerM: val })
+                    onChangeWallRef({ ...activeWallRef, horizontalFromCornerM: val })
                   }
                 />
               </label>
@@ -977,9 +1179,9 @@ export function CalibrationWizard({
                   min={0}
                   max={10}
                   decimals={3}
-                  value={wallPlacement.heightAboveFloorM}
+                  value={activeWallRef.heightAboveFloorM}
                   onChange={(val) =>
-                    onChangeWallPlacement({ ...wallPlacement, heightAboveFloorM: val })
+                    onChangeWallRef({ ...activeWallRef, heightAboveFloorM: val })
                   }
                 />
               </label>
@@ -989,10 +1191,10 @@ export function CalibrationWizard({
                   min={0}
                   max={20}
                   decimals={4}
-                  value={wallPlacement.wallOffsetM}
+                  value={activeWallRef.wallOffsetM}
                   onChange={(m) =>
-                    onChangeWallPlacement({
-                      ...wallPlacement,
+                    onChangeWallRef({
+                      ...activeWallRef,
                       wallOffsetM: Number(m.toFixed(4)),
                     })
                   }

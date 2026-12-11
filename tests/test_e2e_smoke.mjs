@@ -85,12 +85,14 @@ try {
   assert.equal(health.vision.ok, true);
   console.log('PASS: /api/health (API + Vision online)');
 
-  // 2. Rooms seeded
-  const roomsData = await (await fetch(`${apiBase}/api/rooms`)).json();
-  assert.ok(roomsData.rooms.length >= 1);
-  const room = roomsData.rooms[0].room;
-  const camId = room.cameras[0].id;
-  console.log(`PASS: /api/rooms (seeded ${room.roomId} with ${camId})`);
+  // 2. Floors seeded
+  const floorsData = await (await fetch(`${apiBase}/api/floors`)).json();
+  assert.ok(floorsData.floors.length >= 1);
+  const floor = floorsData.floors[0].floor;
+  const camId = floor.cameras[0].id;
+  const firstWall = floor.walls.find((w) => w.kind === 'wall');
+  assert.ok(firstWall);
+  console.log(`PASS: /api/floors (seeded ${floor.floorId} with ${camId}, ${floor.rooms.length} rooms)`);
 
   // 3. Single JPEG snapshot
   const snapRes = await fetch(`${apiBase}/api/cameras/${camId}/frame.jpg?overlay=pose`);
@@ -124,7 +126,7 @@ try {
   console.log(`PASS: /stream.mjpeg (${boundaryCount} frames, ${totalBytes} bytes)`);
 
   // 5. WebSocket telemetry: starts clap-gated (idle), switches live to always-on, receives 33 landmarks + ray
-  const wsUrl = `ws://127.0.0.1:${apiPort}/ws/telemetry?roomId=${room.roomId}&cameraId=${camId}&inference=1&clapGated=1`;
+  const wsUrl = `ws://127.0.0.1:${apiPort}/ws/telemetry?floorId=${floor.floorId}&cameraId=${camId}&inference=1&clapGated=1`;
   const wsFrames = await new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
     const collected = { idleSeen: false, trackingFrame: null };
@@ -169,7 +171,7 @@ try {
     await fetch(`${apiBase}/api/cameras/${camId}/sim-mode`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ mode: 'charuco_intrinsics', sampleIndex: i, roomDimensions: room.dimensions, boardSpec }),
+      body: JSON.stringify({ mode: 'charuco_intrinsics', sampleIndex: i, roomDimensions: [8.2, 3.9, 2.5], boardSpec }),
     });
     const detRes = await fetch(`${apiBase}/api/calibration/intrinsics/detect`, {
       method: 'POST',
@@ -187,7 +189,7 @@ try {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      roomId: room.roomId,
+      floorId: floor.floorId,
       cameraId: camId,
       boardSpec,
       imageWidth: samples[0].imageWidth,
@@ -199,14 +201,23 @@ try {
   const intr = await solveIntrRes.json();
   const calId = intr.profile.calibrationId;
 
-  const solvePtsRes = await fetch(`${apiBase}/api/calibration/extrinsics/solve-points`, {
+  // Save reusable lens profile
+  const lpRes = await fetch(`${apiBase}/api/lens-profiles`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Test Wyze Lens', calibrationId: calId }),
+  });
+  assert.equal(lpRes.status, 200);
+
+  const solvePtsRes = await fetch(`${apiBase}/api/calibration/extrinsics/solve-wall-points`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      roomId: room.roomId,
+      floorId: floor.floorId,
       cameraId: camId,
       calibrationId: calId,
-      wall: 'north_ymax',
+      wallId: firstWall.id,
+      flipSide: false,
       imagePoints2d: [
         [240, 140],
         [1040, 140],
@@ -221,17 +232,17 @@ try {
   assert.equal(assets.samples.length, 4);
   assert.ok(assets.extrinsicsPreviewUrl);
   assert.ok(assets.wallSnapshotUrl);
-  assert.equal(assets.extrinsicsMeta.wall, 'north_ymax');
+  assert.equal(assets.extrinsicsMeta.wallId, firstWall.id);
 
   const imgCheck = await fetch(`${apiBase}${assets.wallSnapshotUrl}`);
   assert.equal(imgCheck.status, 200);
-  console.log('PASS: Calibration detect -> solve intrinsics -> solve 4 corners -> assets persisted');
+  console.log('PASS: Calibration detect -> solve intrinsics -> save lens profile -> solve wall corners -> assets persisted');
 
   // 7. HA toggle dry-run returns structured event
   const toggleRes = await fetch(`${apiBase}/api/ha/toggle`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ roomId: room.roomId, entityId: 'light.test_lamp', action: 'toggle' }),
+    body: JSON.stringify({ floorId: floor.floorId, entityId: 'light.test_lamp', action: 'toggle' }),
   });
   assert.equal(toggleRes.status, 200);
   const toggleData = await toggleRes.json();

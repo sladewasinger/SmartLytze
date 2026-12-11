@@ -1,59 +1,22 @@
 services:
-  vision:
-    build:
-      context: ./services/vision
-    ports:
-      - "127.0.0.1:8001:8001"
-    volumes:
-      - ./data:/app/data
-      - vision_models:/app/data/models
-    environment:
-      - VISION_PORT=8001
-      - DATA_DIR=/app/data
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-
-  api:
+  smartlytze:
     build:
       context: .
-      dockerfile: apps/api/Dockerfile
+      dockerfile: Dockerfile
     ports:
-      - "127.0.0.1:3001:3001"
+      - "3001:3001"
     volumes:
       - ./data:/app/data
-      - ./configs:/app/configs:ro
+      - smartlytze_models:/app/data/models
     environment:
       - PORT=3001
       - HOST=0.0.0.0
-      - VISION_SERVICE_URL=http://vision:8001
       - DATA_DIR=/app/data
+      - POSE_MODEL=${POSE_MODEL:-full}
       - HA_DRY_RUN=${HA_DRY_RUN:-false}
       - HA_BASE_URL=${HA_BASE_URL:-}
       - HA_TOKEN=${HA_TOKEN:-}
-    depends_on:
-      vision:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-
-  web:
-    build:
-      context: .
-      dockerfile: apps/web/Dockerfile
-    ports:
-      - "5173:80"
-    depends_on:
-      api:
-        condition: service_healthy
     restart: unless-stopped
 
 volumes:
-  vision_models:
+  smartlytze_models:

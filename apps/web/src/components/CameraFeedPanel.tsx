@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Camera, CheckCircle2, Eye, EyeOff, Mic, Radio, RefreshCw, Trash2 } from 'lucide-react';
-import type { CameraConfig, RoomConfig } from '@smartlytze/contracts';
+import type { CameraConfig, FloorConfig } from '@smartlytze/contracts';
 
 interface Props {
-  room: RoomConfig;
+  floor: FloorConfig;
   selectedCameraId: string | null;
   streamActive?: boolean;
   onSelectCamera: (id: string) => void;
-  onRoomUpdated: (room: RoomConfig) => void;
+  onFloorUpdated: (floor: FloorConfig) => void;
 }
 
 interface ProbeResult {
@@ -26,11 +26,11 @@ interface ProbeResult {
 }
 
 export function CameraFeedPanel({
-  room,
+  floor,
   selectedCameraId,
   streamActive = true,
   onSelectCamera,
-  onRoomUpdated,
+  onFloorUpdated,
 }: Props) {
   const [camId, setCamId] = useState('cam-wyze-1');
   const [camName, setCamName] = useState('Wyze Cam v3');
@@ -60,7 +60,7 @@ export function CameraFeedPanel({
   } | null>(null);
 
   const activeCam: CameraConfig | undefined =
-    room.cameras.find((c) => c.id === selectedCameraId) ?? room.cameras[0];
+    floor.cameras.find((c) => c.id === selectedCameraId) ?? floor.cameras[0];
 
   const mjpegUrl = activeCam
     ? `/api/cameras/${encodeURIComponent(activeCam.id)}/stream.mjpeg?overlay=${overlay}&t=${streamRetryTick}`
@@ -129,13 +129,15 @@ export function CameraFeedPanel({
   const handleTestClap = async () => {
     if (!activeCam) return;
     try {
-      const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/test-clap`, {
+      const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/test-clap`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ clapCount: room.clapCount }),
+        body: JSON.stringify({ cameraId: activeCam.id, clapCount: floor.clapCount }),
       });
       if (res.ok) {
-        setAudioStatus(await res.json());
+        const data = await res.json();
+        const camSt = (data.cameras ?? []).find((c: { cameraId: string }) => c.cameraId === activeCam.id);
+        if (camSt) setAudioStatus(camSt);
       } else {
         setStatusMsg({ text: `Clap simulation failed (HTTP ${res.status}).`, isError: true });
       }
@@ -153,7 +155,7 @@ export function CameraFeedPanel({
       const payload = useExisting && activeCam
         ? {
             cameraId: activeCam.id,
-            roomId: room.roomId,
+            roomId: floor.floorId,
             sourceType: activeCam.sourceType,
           }
         : {
@@ -192,7 +194,7 @@ export function CameraFeedPanel({
     setSaving(true);
     setStatusMsg(null);
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(room.roomId)}/cameras`, {
+      const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/cameras`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -212,7 +214,7 @@ export function CameraFeedPanel({
         });
         return;
       }
-      onRoomUpdated(data.room);
+      onFloorUpdated(data.floor);
       onSelectCamera(camId.trim());
       setStreamUrl('');
       setStatusMsg({ text: 'Camera saved (stream URL stored server-side only).', isError: false });
@@ -229,12 +231,12 @@ export function CameraFeedPanel({
     }
     try {
       const res = await fetch(
-        `/api/rooms/${encodeURIComponent(room.roomId)}/cameras/${encodeURIComponent(cam.id)}`,
+        `/api/floors/${encodeURIComponent(floor.floorId)}/cameras/${encodeURIComponent(cam.id)}`,
         { method: 'DELETE' },
       );
       if (res.ok) {
         const data = await res.json();
-        onRoomUpdated(data.room);
+        onFloorUpdated(data.floor);
       } else {
         setStatusMsg({ text: `Delete failed (HTTP ${res.status}).`, isError: true });
       }
@@ -252,7 +254,7 @@ export function CameraFeedPanel({
   };
 
   const prepareNewCameraForm = () => {
-    const nextIdx = room.cameras.length + 1;
+    const nextIdx = floor.cameras.length + 1;
     setCamId(`cam-${nextIdx}`);
     setCamName(`Camera ${nextIdx}`);
     setSourceType('rtsp');
@@ -266,14 +268,14 @@ export function CameraFeedPanel({
       <div className="card">
         <div className="card-title">
           <span>Registered Cameras</span>
-          <span className="muted">{room.cameras.length} in room</span>
+          <span className="muted">{floor.cameras.length} on floor</span>
         </div>
 
-        {room.cameras.length === 0 && (
-          <div className="muted">No cameras registered in this room yet. Add one below.</div>
+        {floor.cameras.length === 0 && (
+          <div className="muted">No cameras registered on this floor yet. Add one below.</div>
         )}
 
-        {room.cameras.map((c) => (
+        {floor.cameras.map((c) => (
           <div
             key={c.id}
             className={`list-item ${activeCam?.id === c.id ? 'selected' : ''}`}
@@ -344,7 +346,7 @@ export function CameraFeedPanel({
               <Radio size={14} /> {probing ? 'Testing...' : 'Test Active Stream (ffprobe)'}
             </button>
             <button className="btn" onClick={() => void handleTestClap()}>
-              <Mic size={14} /> Simulate {room.clapCount}-Clap Trigger
+              <Mic size={14} /> Simulate {floor.clapCount}-Clap Trigger
             </button>
           </div>
           {audioStatus && (
@@ -354,7 +356,7 @@ export function CameraFeedPanel({
             >
               <span className="mono">
                 Mic: {audioStatus.connected ? `${audioStatus.rmsDb} dBFS (floor ${audioStatus.noiseFloorDb})` : audioStatus.enabled ? 'connecting...' : 'disabled'} •{' '}
-                Claps: {audioStatus.pendingClaps}/{audioStatus.requiredClaps ?? room.clapCount} (triggers: {audioStatus.triggerCount}) •{' '}
+                Claps: {audioStatus.pendingClaps}/{audioStatus.requiredClaps ?? floor.clapCount} (triggers: {audioStatus.triggerCount}) •{' '}
                 {audioStatus.inferenceActive ? `ACTIVE (${audioStatus.activeRemainingSec}s)` : 'idle'}
                 {audioStatus.lastError ? ` • ${audioStatus.lastError}` : ''}
               </span>

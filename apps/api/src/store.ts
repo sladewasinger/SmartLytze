@@ -4,8 +4,13 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   CalibrationProfileSchema,
+  FloorConfigSchema,
+  LensProfileSchema,
   RoomConfigSchema,
+  createSampleMainFloor,
   type CalibrationProfile,
+  type FloorConfig,
+  type LensProfile,
   type RoomConfig,
   type TelemetryFrame,
 } from '@smartlytze/contracts';
@@ -45,6 +50,8 @@ export interface SavedIntrinsicsSample {
 export interface SavedExtrinsicsMeta {
   method: 'corners' | 'board';
   wall?: 'north_ymax' | 'south_y0' | 'west_x0' | 'east_xmax';
+  wallId?: string;
+  flipSide?: boolean;
   wallQuad?: Array<[number, number]>;
   updatedAt: string;
 }
@@ -72,6 +79,7 @@ export class AppStore {
   readonly snapshotsDir: string;
   readonly replaysDir: string;
   readonly calibrationsDir: string;
+  readonly backdropsDir: string;
   private secretsCache: StructuredSecrets | null = null;
 
   constructor(dataDir: string) {
@@ -80,11 +88,13 @@ export class AppStore {
     this.snapshotsDir = path.join(this.dataDir, 'snapshots');
     this.replaysDir = path.join(this.dataDir, 'replays');
     this.calibrationsDir = path.join(this.dataDir, 'calibrations');
+    this.backdropsDir = path.join(this.dataDir, 'backdrops');
 
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.snapshotsDir, { recursive: true });
     fs.mkdirSync(this.replaysDir, { recursive: true });
     fs.mkdirSync(this.calibrationsDir, { recursive: true });
+    fs.mkdirSync(this.backdropsDir, { recursive: true });
 
     this.db = new DatabaseSync(path.join(this.dataDir, 'smartlytze.db'));
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
@@ -93,6 +103,18 @@ export class AppStore {
         room_id TEXT PRIMARY KEY,
         version INTEGER NOT NULL DEFAULT 1,
         config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS floors (
+        floor_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL DEFAULT 1,
+        config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS lens_profiles (
+        lens_profile_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        profile_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS calibrations (
@@ -120,6 +142,48 @@ export class AppStore {
         created_at TEXT NOT NULL
       );
     `);
+  }
+
+  seedDefaultFloorIfEmpty(): void {
+    const countRow = this.db.prepare('SELECT COUNT(*) as c FROM floors').get() as { c: number };
+    if (countRow.c > 0) return;
+    this.saveFloor(createSampleMainFloor());
+  }
+
+  migrateLegacyCalibrationsToLensProfiles(): number {
+    const rows = this.db
+      .prepare('SELECT profile_json FROM calibrations')
+      .all() as Array<{ profile_json: string }>;
+    let created = 0;
+    for (const r of rows) {
+      try {
+        const cal = CalibrationProfileSchema.parse(JSON.parse(r.profile_json));
+        const lpId = `lens-${this.safeSegment(cal.calibrationId)}`.slice(0, 64);
+        if (this.getLensProfile(lpId)) continue;
+        const profile: LensProfile = LensProfileSchema.parse({
+          lensProfileId: lpId,
+          name: `Saved Lens (${cal.cameraId} ${cal.imageWidth}x${cal.imageHeight})`,
+          imageWidth: cal.imageWidth,
+          imageHeight: cal.imageHeight,
+          cameraMatrix: cal.cameraMatrix,
+          distCoeffs: cal.distCoeffs,
+          distortionModel: cal.distortionModel,
+          intrinsicsRmsErrorPx: cal.intrinsicsRmsErrorPx,
+          intrinsicsSampleCount: cal.intrinsicsSampleCount,
+          boardSpec: cal.boardSpec,
+          createdAt: cal.createdAt,
+          updatedAt: cal.updatedAt,
+        });
+        this.saveLensProfile(profile);
+        if (!cal.lensProfileId) {
+          this.saveCalibration({ ...cal, lensProfileId: lpId });
+        }
+        created += 1;
+      } catch {
+        // Ignore malformed legacy calibration entries
+      }
+    }
+    return created;
   }
 
   seedDefaultRoomIfEmpty(exampleRoomPath: string): void {
@@ -328,6 +392,170 @@ export class AppStore {
       // ignore cleanup error
     }
     return true;
+  }
+
+  // ---------------- Floors & Lens Profiles ----------------
+
+  listFloors(): Array<{ floor: FloorConfig; version: number; updatedAt: string }> {
+    const rows = this.db
+      .prepare('SELECT config_json, version, updated_at FROM floors ORDER BY floor_id')
+      .all() as Array<{ config_json: string; version: number; updated_at: string }>;
+
+    const secrets = this.readSecrets();
+    return rows.map((r) => {
+      const parsed = FloorConfigSchema.parse(JSON.parse(r.config_json));
+      parsed.cameras = parsed.cameras.map((cam) => ({
+        ...cam,
+        hasSecret: cam.sourceType === 'simulated' || Boolean(secrets.streams[cam.streamSecretRef]),
+      }));
+      return { floor: parsed, version: r.version, updatedAt: r.updated_at };
+    });
+  }
+
+  getFloor(floorId: string): { floor: FloorConfig; version: number; updatedAt: string } | null {
+    const row = this.db
+      .prepare('SELECT config_json, version, updated_at FROM floors WHERE floor_id = ?')
+      .get(floorId) as { config_json: string; version: number; updated_at: string } | undefined;
+    if (!row) return null;
+
+    const secrets = this.readSecrets();
+    const parsed = FloorConfigSchema.parse(JSON.parse(row.config_json));
+    parsed.cameras = parsed.cameras.map((cam) => ({
+      ...cam,
+      hasSecret: cam.sourceType === 'simulated' || Boolean(secrets.streams[cam.streamSecretRef]),
+    }));
+    return { floor: parsed, version: row.version, updatedAt: row.updated_at };
+  }
+
+  saveFloor(floorInput: FloorConfig): { floor: FloorConfig; version: number; updatedAt: string } {
+    const parsed = FloorConfigSchema.parse(floorInput);
+    const existing = this.db
+      .prepare('SELECT version, config_json FROM floors WHERE floor_id = ?')
+      .get(parsed.floorId) as { version: number; config_json: string } | undefined;
+
+    const nextVersion = existing ? existing.version + 1 : 1;
+    const now = new Date().toISOString();
+
+    if (existing) {
+      const snapPath = this.resolveContainedPath(
+        this.snapshotsDir,
+        `floor-${this.safeSegment(parsed.floorId)}.lkg.json`,
+      );
+      const tmp = `${snapPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, existing.config_json, 'utf8');
+      fs.renameSync(tmp, snapPath);
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO floors (floor_id, version, config_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(floor_id) DO UPDATE SET
+           version = excluded.version,
+           config_json = excluded.config_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(parsed.floorId, nextVersion, JSON.stringify(parsed), now);
+
+    return this.getFloor(parsed.floorId)!;
+  }
+
+  deleteFloor(floorId: string): boolean {
+    const existing = this.getFloor(floorId);
+    const res = this.db.prepare('DELETE FROM floors WHERE floor_id = ?').run(floorId);
+    if (Number(res.changes) === 0) return false;
+    if (existing) {
+      for (const cam of existing.floor.cameras) {
+        this.deleteStreamSecret(cam.streamSecretRef);
+      }
+      if (existing.floor.backdrop?.filename) {
+        this.deleteBackdropFile(existing.floor.backdrop.filename);
+      }
+    }
+    this.db.prepare('DELETE FROM calibrations WHERE room_id = ?').run(floorId);
+    try {
+      const snapPath = this.resolveContainedPath(
+        this.snapshotsDir,
+        `floor-${this.safeSegment(floorId)}.lkg.json`,
+      );
+      if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath);
+    } catch {
+      // ignore cleanup error
+    }
+    return true;
+  }
+
+  listLensProfiles(): LensProfile[] {
+    const rows = this.db
+      .prepare('SELECT profile_json FROM lens_profiles ORDER BY updated_at DESC')
+      .all() as Array<{ profile_json: string }>;
+    return rows.map((r) => LensProfileSchema.parse(JSON.parse(r.profile_json)));
+  }
+
+  getLensProfile(lensProfileId: string): LensProfile | null {
+    const row = this.db
+      .prepare('SELECT profile_json FROM lens_profiles WHERE lens_profile_id = ?')
+      .get(lensProfileId) as { profile_json: string } | undefined;
+    if (!row) return null;
+    return LensProfileSchema.parse(JSON.parse(row.profile_json));
+  }
+
+  saveLensProfile(profileInput: LensProfile): LensProfile {
+    const parsed = LensProfileSchema.parse(profileInput);
+    this.db
+      .prepare(
+        `INSERT INTO lens_profiles (lens_profile_id, name, profile_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(lens_profile_id) DO UPDATE SET
+           name = excluded.name,
+           profile_json = excluded.profile_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(parsed.lensProfileId, parsed.name, JSON.stringify(parsed), parsed.updatedAt);
+    return parsed;
+  }
+
+  deleteLensProfile(lensProfileId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM lens_profiles WHERE lens_profile_id = ?')
+      .run(lensProfileId);
+    return Number(res.changes) > 0;
+  }
+
+  saveBackdropFile(floorId: string, ext: string, buffer: Buffer): string {
+    const safeExt = ['png', 'jpg', 'jpeg', 'webp'].includes(ext.toLowerCase())
+      ? ext.toLowerCase()
+      : 'png';
+    const filename = `backdrop-${this.safeSegment(floorId)}-${Date.now()}.${safeExt}`;
+    const fullPath = this.resolveContainedPath(this.backdropsDir, filename);
+    const tmp = `${fullPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, buffer);
+    fs.renameSync(tmp, fullPath);
+    return filename;
+  }
+
+  getBackdropFile(filename: string): Buffer | null {
+    if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp)$/i.test(filename) || filename.includes('..')) {
+      return null;
+    }
+    const fullPath = path.resolve(this.backdropsDir, filename);
+    if (!fullPath.startsWith(this.backdropsDir + path.sep)) return null;
+    if (!fs.existsSync(fullPath)) return null;
+    return fs.readFileSync(fullPath);
+  }
+
+  deleteBackdropFile(filename: string): void {
+    if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp)$/i.test(filename) || filename.includes('..')) {
+      return;
+    }
+    const fullPath = path.resolve(this.backdropsDir, filename);
+    if (fullPath.startsWith(this.backdropsDir + path.sep) && fs.existsSync(fullPath)) {
+      try {
+        fs.unlinkSync(fullPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
   }
 
   listCalibrations(roomId?: string): CalibrationProfile[] {
@@ -665,6 +893,8 @@ export class AppStore {
       rawSnapshotJpegB64?: string;
       method: 'corners' | 'board';
       wall?: SavedExtrinsicsMeta['wall'];
+      wallId?: string;
+      flipSide?: boolean;
       wallQuad?: Array<[number, number]>;
     },
   ): void {
@@ -691,6 +921,8 @@ export class AppStore {
     const nextMeta: SavedExtrinsicsMeta = {
       method: payload.method,
       wall: payload.wall ?? prevMeta?.wall,
+      wallId: payload.wallId ?? prevMeta?.wallId,
+      flipSide: payload.flipSide ?? prevMeta?.flipSide,
       wallQuad: payload.wallQuad ?? prevMeta?.wallQuad,
       updatedAt: new Date().toISOString(),
     };

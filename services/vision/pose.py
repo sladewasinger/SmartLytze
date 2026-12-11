@@ -635,18 +635,29 @@ def simulate_room_pose(
     t_room_to_cam: list[float] | None = None,
     K_list: list[list[float]] | None = None,
     dist_list: list[float] | None = None,
+    floor_bounds: list[float] | None = None,
 ) -> dict[str, Any]:
-    """Generate a physically plausible 33-landmark standing person pointing at room lights."""
+    """Generate a physically plausible 33-landmark standing person pointing at room/floor lights."""
     L, W, H = room_dims
-    px = L * 0.48 + 0.35 * math.sin(t_sec * 0.4)
-    py = W * 0.45 + 0.25 * math.cos(t_sec * 0.3)
+    if floor_bounds and len(floor_bounds) >= 5:
+        min_x, min_y, max_x, max_y, max_h = [float(v) for v in floor_bounds[:5]]
+        cx = (min_x + max_x) * 0.5
+        cy = (min_y + max_y) * 0.5
+        span_x = max(0.5, max_x - min_x)
+        span_y = max(0.5, max_y - min_y)
+    else:
+        cx, cy, max_h = L * 0.5, W * 0.5, H
+        span_x, span_y = L, W
+
+    px = cx + min(0.5, span_x * 0.1) * math.sin(t_sec * 0.4)
+    py = cy + min(0.35, span_y * 0.08) * math.cos(t_sec * 0.3)
 
     enabled_lights = [lt for lt in lights if lt.get("enabled", True)]
     if enabled_lights:
         target_idx = int(t_sec / 4.0) % len(enabled_lights)
         target = np.array(enabled_lights[target_idx]["center"], dtype=np.float64)
     else:
-        target = np.array([L * 0.5, W * 0.5, H - 0.1], dtype=np.float64)
+        target = np.array([cx, cy, max_h - 0.1], dtype=np.float64)
 
     r_shoulder = np.array([px + 0.18, py, 1.42], dtype=np.float64)
     aim = target - r_shoulder
@@ -729,10 +740,11 @@ def floor_anchor_localize(
     R_room_to_cam: list[list[float]],
     t_room_to_cam: list[float],
     room_dimensions: list[float] | None = None,
+    floor_bounds: list[float] | None = None,
 ) -> tuple[list[list[float]], str]:
     """
     Transform MediaPipe camera-aligned hip-relative landmarks ([+X right, +Y down, +Z away])
-    into calibrated room coordinates (right-handed Z-up):
+    into calibrated room/floor coordinates (right-handed Z-up):
     1. Prefer floor-plane ray intersection when >= 2 foot/ankle landmarks are visible,
        rotating the skeleton from camera axes into room axes via R_room_to_cam.T.
     2. Otherwise run solvePnP on visible body joints (sitting/occluded feet) and transform
@@ -749,6 +761,12 @@ def floor_anchor_localize(
 
     cam_pos = -R.T @ t_vec
     L, W, _ = room_dimensions or [4.8, 3.9, 2.5]
+    if floor_bounds and len(floor_bounds) >= 4:
+        min_x, min_y, max_x, max_y = [float(v) for v in floor_bounds[:4]]
+    else:
+        min_x, min_y, max_x, max_y = 0.0, 0.0, float(L), float(W)
+    center_x = (min_x + max_x) * 0.5
+    center_y = (min_y + max_y) * 0.5
     anchors_room: list[np.ndarray] = []
     anchors_rel_room: list[np.ndarray] = []
 
@@ -765,11 +783,11 @@ def floor_anchor_localize(
             if abs(ray_room[2]) < 1e-4:
                 continue
             s = (plane_z - cam_pos[2]) / ray_room[2]
-            if s <= 0.1 or s > 15.0:
+            if s <= 0.1 or s > 20.0:
                 continue
             hit = cam_pos + s * ray_room
-            # Reject horizon outliers landing far outside the room footprint
-            if hit[0] < -0.75 or hit[0] > L + 0.75 or hit[1] < -0.75 or hit[1] > W + 0.75:
+            # Reject horizon outliers landing far outside the floorplan footprint
+            if hit[0] < min_x - 0.75 or hit[0] > max_x + 0.75 or hit[1] < min_y - 0.75 or hit[1] > max_y + 0.75:
                 continue
             anchors_room.append(hit)
             anchors_rel_room.append(rel_room[idx])
@@ -837,7 +855,7 @@ def floor_anchor_localize(
         room_pts = (rel_room + offset).tolist()
         return [[round(v, 4) for v in row] for row in room_pts], "floor_anchor"
 
-    room_pts = (rel_room + np.array([L * 0.5, W * 0.5, 1.0])).tolist()
+    room_pts = (rel_room + np.array([center_x, center_y, 1.0])).tolist()
     return [[round(v, 4) for v in row] for row in room_pts], "center_fallback"
 
 

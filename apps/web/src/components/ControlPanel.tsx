@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Hand, Mic, Pause, Play, RotateCcw, ShieldAlert } from 'lucide-react';
-import type { LightActionMode, RoomConfig, TelemetryFrame } from '@smartlytze/contracts';
+import type { FloorConfig, LightActionMode, TelemetryFrame } from '@smartlytze/contracts';
 import { NumberInput } from './NumberInput';
 
 interface HaEvent {
@@ -14,7 +14,8 @@ interface HaEvent {
   createdAt: string;
 }
 
-interface AudioStatus {
+interface CameraAudioStatus {
+  cameraId: string;
   enabled: boolean;
   connected: boolean;
   rmsDb: number;
@@ -27,15 +28,27 @@ interface AudioStatus {
   activeRemainingSec: number;
 }
 
+interface FloorAudioSummary {
+  floorId: string;
+  activeSession: {
+    activeCameraId: string;
+    activeClapCount: number;
+    remainingSec: number;
+    toggledEntities: string[];
+    arbitrationStatus: string;
+  } | null;
+  cameras: CameraAudioStatus[];
+}
+
 interface Props {
-  room: RoomConfig;
+  floor: FloorConfig;
   selectedCameraId: string | null;
   liveTelemetry: TelemetryFrame | null;
   inferenceEnabled: boolean;
   onToggleInference: (enabled: boolean) => void;
   clapGated: boolean;
   onToggleClapGated: (gated: boolean) => void;
-  onUpdateRoom: (patch: Partial<RoomConfig>) => void;
+  onUpdateFloor: (patch: Partial<FloorConfig>) => void;
 }
 
 function formatActionLabel(action: string): string {
@@ -45,19 +58,19 @@ function formatActionLabel(action: string): string {
 }
 
 export function ControlPanel({
-  room,
+  floor,
   selectedCameraId,
   liveTelemetry,
   inferenceEnabled,
   onToggleInference,
   clapGated,
   onToggleClapGated,
-  onUpdateRoom,
+  onUpdateFloor,
 }: Props) {
   const [haEvents, setHaEvents] = useState<HaEvent[]>([]);
-  const [audioStatus, setAudioStatus] = useState<AudioStatus | null>(null);
+  const [floorAudio, setFloorAudio] = useState<FloorAudioSummary | null>(null);
 
-  const activeCam = room.cameras.find((c) => c.id === selectedCameraId) ?? room.cameras[0];
+  const activeCam = floor.cameras.find((c) => c.id === selectedCameraId) ?? floor.cameras[0];
 
   useEffect(() => {
     let cancelled = false;
@@ -68,7 +81,7 @@ export function ControlPanel({
         if (res.ok && !cancelled) {
           const data = await res.json();
           const all = (data.events as HaEvent[]) ?? [];
-          setHaEvents(all.filter((e) => e.roomId === room.roomId));
+          setHaEvents(all.filter((e) => e.roomId === floor.floorId));
         }
       } catch {
         // Ignore transient poll errors
@@ -83,27 +96,23 @@ export function ControlPanel({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [room.roomId]);
+  }, [floor.floorId]);
 
   useEffect(() => {
-    if (!activeCam) {
-      setAudioStatus(null);
-      return;
-    }
-    setAudioStatus(null);
+    setFloorAudio(null);
     let cancelled = false;
     let timerId: number | null = null;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/status`);
+        const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/status`);
         if (res.ok && !cancelled) {
-          setAudioStatus(await res.json());
+          setFloorAudio(await res.json());
         }
       } catch {
         // Ignore transient poll errors
       } finally {
         if (!cancelled) {
-          timerId = window.setTimeout(() => void poll(), 600);
+          timerId = window.setTimeout(() => void poll(), 500);
         }
       }
     };
@@ -112,34 +121,36 @@ export function ControlPanel({
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [activeCam?.id]);
+  }, [floor.floorId]);
 
   const handleSimulateClap = async () => {
     if (!activeCam) return;
     try {
-      const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/test-clap`, {
+      const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/test-clap`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ clapCount: room.clapCount }),
+        body: JSON.stringify({ cameraId: activeCam.id, clapCount: floor.clapCount }),
       });
       if (res.ok) {
-        setAudioStatus(await res.json());
+        setFloorAudio(await res.json());
       }
     } catch {
       // Ignore network failure on manual test trigger
     }
   };
 
+  const audioStatus = floorAudio?.cameras.find((c) => c.cameraId === activeCam?.id) ?? null;
+  const activeSession = floorAudio?.activeSession ?? null;
   const topCandidate = liveTelemetry?.candidateScores?.[0];
   const targetLight = liveTelemetry?.selectedEntityId
     ? ((topCandidate && topCandidate.entityId === liveTelemetry.selectedEntityId
-        ? room.lights.find((l) => l.id === topCandidate.lightId)
-        : null) ?? room.lights.find((l) => l.entityId === liveTelemetry.selectedEntityId))
+        ? floor.lights.find((l) => l.id === topCandidate.lightId)
+        : null) ?? floor.lights.find((l) => l.entityId === liveTelemetry.selectedEntityId))
     : null;
   const presetWindows = [3, 5, 7, 10, 15];
-  const windowOptions = presetWindows.includes(room.listenWindowSec)
+  const windowOptions = presetWindows.includes(floor.listenWindowSec)
     ? presetWindows
-    : [...presetWindows, room.listenWindowSec].sort((a, b) => a - b);
+    : [...presetWindows, floor.listenWindowSec].sort((a, b) => a - b);
 
   return (
     <>
@@ -174,11 +185,13 @@ export function ControlPanel({
 
         <div className="muted">
           {clapGated
-            ? `Stays idle until you clap ${room.clapCount} times, then tracks your aim for ${room.listenWindowSec}s and stops after one light responds.`
+            ? floor.multiPointMode
+              ? `Clap ${floor.clapCount}× to aim across multiple lights—each toggled light extends the window by +${floor.multiPointExtendSec}s and locks out until you lower your arm.`
+              : `Stays idle until you clap ${floor.clapCount}× (loudest mic on floor wins), then tracks your aim for ${floor.listenWindowSec}s.`
             : 'Tracks your pointing continuously without clapping—great for checking aim while setting up.'}
         </div>
 
-        {!clapGated && !room.dryRun && (
+        {!clapGated && !floor.dryRun && (
           <div className="banner-warn">
             <AlertTriangle size={16} style={{ flexShrink: 0 }} />
             <div style={{ flex: 1 }}>
@@ -188,7 +201,7 @@ export function ControlPanel({
             <button
               className="btn"
               style={{ flexShrink: 0 }}
-              onClick={() => onUpdateRoom({ dryRun: true })}
+              onClick={() => onUpdateFloor({ dryRun: true })}
             >
               Safe Test Mode
             </button>
@@ -197,17 +210,19 @@ export function ControlPanel({
 
         {activeCam && (
           <div
-            className={`pill ${audioStatus?.inferenceActive ? 'ok' : ''}`}
+            className={`pill ${activeSession || audioStatus?.inferenceActive ? 'ok' : ''}`}
             style={{ borderRadius: 8, padding: '8px 10px', justifyContent: 'space-between', width: '100%' }}
           >
             <span className="row" style={{ gap: 6 }}>
               <Mic size={14} />
               <span>
-                {audioStatus?.inferenceActive
-                  ? `Aiming (${audioStatus.activeRemainingSec}s left${audioStatus.activeClapCount ? ` • ${audioStatus.activeClapCount} claps` : ''})`
-                  : audioStatus?.connected
-                    ? `Waiting for ${room.clapCount} claps (${audioStatus.pendingClaps}/${room.clapCount})`
-                    : `${activeCam.name} mic idle`}
+                {activeSession
+                  ? `${activeSession.arbitrationStatus} • ${activeSession.remainingSec}s left`
+                  : audioStatus?.inferenceActive
+                    ? `Aiming (${audioStatus.activeRemainingSec}s left${audioStatus.activeClapCount ? ` • ${audioStatus.activeClapCount} claps` : ''})`
+                    : audioStatus?.connected
+                      ? `Waiting for ${floor.clapCount} claps (${audioStatus.pendingClaps}/${floor.clapCount})`
+                      : `${floor.cameras.length} camera(s) listening on floor`}
               </span>
             </span>
             <button
@@ -219,22 +234,50 @@ export function ControlPanel({
             </button>
           </div>
         )}
+
+        {activeSession && activeSession.toggledEntities.length > 0 && (
+          <div className="row" style={{ gap: 6 }}>
+            <span className="muted">Chain toggled:</span>
+            {activeSession.toggledEntities.map((eid) => (
+              <span key={eid} className="pill ok mono">
+                {eid}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="card">
         <div className="card-title">
-          <span>Room Clap Rules</span>
-          <span className={`pill ${room.dryRun ? 'warn' : 'ok'}`}>
-            {room.dryRun ? 'Safe Test Mode' : 'Live Home Assistant'}
+          <span>Floor Clap &amp; Pointing Rules</span>
+          <span className={`pill ${floor.dryRun ? 'warn' : 'ok'}`}>
+            {floor.dryRun ? 'Safe Test Mode' : 'Live Home Assistant'}
           </span>
+        </div>
+
+        <div className="segmented">
+          <button
+            type="button"
+            className={`seg-btn ${!floor.multiPointMode ? 'active' : ''}`}
+            onClick={() => onUpdateFloor({ multiPointMode: false })}
+          >
+            Single Light
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${floor.multiPointMode ? 'active' : ''}`}
+            onClick={() => onUpdateFloor({ multiPointMode: true })}
+          >
+            Multi-Point Chain
+          </button>
         </div>
 
         <div className="grid-3">
           <label className="field">
             Claps Needed
             <select
-              value={room.clapCount}
-              onChange={(e) => onUpdateRoom({ clapCount: Number(e.target.value) })}
+              value={floor.clapCount}
+              onChange={(e) => onUpdateFloor({ clapCount: Number(e.target.value) })}
             >
               <option value={2}>2 claps</option>
               <option value={3}>3 claps</option>
@@ -245,8 +288,8 @@ export function ControlPanel({
           <label className="field">
             Aim Window
             <select
-              value={room.listenWindowSec}
-              onChange={(e) => onUpdateRoom({ listenWindowSec: Number(e.target.value) })}
+              value={floor.listenWindowSec}
+              onChange={(e) => onUpdateFloor({ listenWindowSec: Number(e.target.value) })}
             >
               {windowOptions.map((sec) => (
                 <option key={sec} value={sec}>
@@ -258,8 +301,8 @@ export function ControlPanel({
           <label className="field">
             Default Action
             <select
-              value={room.clapAction}
-              onChange={(e) => onUpdateRoom({ clapAction: e.target.value as LightActionMode })}
+              value={floor.clapAction}
+              onChange={(e) => onUpdateFloor({ clapAction: e.target.value as LightActionMode })}
             >
               <option value="toggle">Toggle On/Off</option>
               <option value="turn_on">Turn On Only</option>
@@ -268,8 +311,23 @@ export function ControlPanel({
           </label>
         </div>
 
+        {floor.multiPointMode && (
+          <label className="field">
+            Chain Extension Per Light
+            <select
+              value={floor.multiPointExtendSec}
+              onChange={(e) => onUpdateFloor({ multiPointExtendSec: Number(e.target.value) })}
+            >
+              <option value={2}>+2 sec per light</option>
+              <option value={3.5}>+3.5 sec per light</option>
+              <option value={5}>+5 sec per light</option>
+              <option value={7}>+7 sec per light</option>
+            </select>
+          </label>
+        )}
+
         <div className="muted">
-          You can override the clap count or action for any individual light in the <b>Room &amp; Lights</b> tab.
+          You can override the clap count or action for any individual light in the <b>Floor &amp; Lights</b> tab.
         </div>
 
         <details>
@@ -286,8 +344,8 @@ export function ControlPanel({
                   min={0}
                   max={170}
                   decimals={0}
-                  value={room.minElbowAngleDeg}
-                  onChange={(val) => onUpdateRoom({ minElbowAngleDeg: val })}
+                  value={floor.minElbowAngleDeg}
+                  onChange={(val) => onUpdateFloor({ minElbowAngleDeg: val })}
                 />
               </label>
               <label className="field">
@@ -296,8 +354,8 @@ export function ControlPanel({
                   min={-75}
                   max={45}
                   decimals={0}
-                  value={room.minForearmPitchDeg}
-                  onChange={(val) => onUpdateRoom({ minForearmPitchDeg: val })}
+                  value={floor.minForearmPitchDeg}
+                  onChange={(val) => onUpdateFloor({ minForearmPitchDeg: val })}
                 />
               </label>
             </div>
@@ -308,8 +366,8 @@ export function ControlPanel({
                   min={0.01}
                   max={0.3}
                   decimals={3}
-                  value={room.minForearmLengthM}
-                  onChange={(val) => onUpdateRoom({ minForearmLengthM: val })}
+                  value={floor.minForearmLengthM}
+                  onChange={(val) => onUpdateFloor({ minForearmLengthM: val })}
                 />
               </label>
               <label className="field">
@@ -318,8 +376,8 @@ export function ControlPanel({
                   min={0.05}
                   max={0.8}
                   decimals={2}
-                  value={room.minArmVisibility}
-                  onChange={(val) => onUpdateRoom({ minArmVisibility: val })}
+                  value={floor.minArmVisibility}
+                  onChange={(val) => onUpdateFloor({ minArmVisibility: val })}
                 />
               </label>
               <label className="field">
@@ -328,8 +386,8 @@ export function ControlPanel({
                   integer
                   min={1}
                   max={12}
-                  value={room.dwellFrames}
-                  onChange={(val) => onUpdateRoom({ dwellFrames: val })}
+                  value={floor.dwellFrames}
+                  onChange={(val) => onUpdateFloor({ dwellFrames: val })}
                 />
               </label>
             </div>
@@ -362,7 +420,7 @@ export function ControlPanel({
                 className="btn"
                 style={{ padding: '4px 9px', fontSize: 12 }}
                 onClick={() =>
-                  onUpdateRoom({
+                  onUpdateFloor({
                     minElbowAngleDeg: 35,
                     minForearmPitchDeg: -35,
                     minForearmLengthM: 0.06,
@@ -399,11 +457,11 @@ export function ControlPanel({
             Aiming at <b>{targetLight.name}</b> ({targetLight.entityId})
           </div>
         ) : liveTelemetry?.pointingRay ? (
-          <div className="muted">Pointing detected—aim at a light fixture inside the room box.</div>
+          <div className="muted">Pointing detected—aim at a light fixture on the floorplan.</div>
         ) : (
           <div className="muted">
-            {clapGated && !audioStatus?.inferenceActive
-              ? `Idle—clap ${room.clapCount} times and point at a light.`
+            {clapGated && !audioStatus?.inferenceActive && !activeSession
+              ? `Idle—clap ${floor.clapCount} times and point at a light.`
               : 'Raise and extend either arm to point at a light.'}
           </div>
         )}
@@ -411,16 +469,18 @@ export function ControlPanel({
         {liveTelemetry && liveTelemetry.candidateScores.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {liveTelemetry.candidateScores.slice(0, 4).map((c) => {
-              const l = room.lights.find((x) => x.id === c.lightId);
+              const l = floor.lights.find((x) => x.id === c.lightId);
               return (
                 <div
                   key={c.lightId}
-                  className={`pill ${c.withinCone ? 'ok' : ''}`}
+                  className={`pill ${c.withinCone ? 'ok' : c.occludedByWall ? 'warn' : ''}`}
                   style={{ justifyContent: 'space-between', width: '100%' }}
                 >
                   <span>{l?.name ?? c.entityId}</span>
                   <span className="mono">
-                    {c.angleDeg}° away {c.withinCone ? '• IN CONE' : ''}
+                    {c.occludedByWall
+                      ? 'BLOCKED BY WALL'
+                      : `${c.angleDeg}° away ${c.withinCone ? '• IN CONE' : ''}`}
                   </span>
                 </div>
               );
@@ -432,7 +492,7 @@ export function ControlPanel({
       <div className="card">
         <div className="card-title">
           <span>Recent Light Activity</span>
-          {room.dryRun && (
+          {floor.dryRun && (
             <span className="row muted" style={{ fontSize: 12 }}>
               <ShieldAlert size={13} /> Safe Test Mode
             </span>

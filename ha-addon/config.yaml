@@ -1,0 +1,27 @@
+name: SmartLytze
+version: "0.2.0"
+slug: smartlytze
+description: Clap-and-point gesture lighting control across multi-room floorplans
+arch:
+  - aarch64
+  - amd64
+init: false
+startup: services
+homeassistant_api: true
+ingress: true
+ingress_port: 3001
+panel_icon: mdi:hand-pointing-up
+ports:
+  "3001/tcp": 3001
+ports_description:
+  "3001/tcp": SmartLytze Web UI & API
+options:
+  pose_model: "lite"
+  dry_run: false
+  ha_url: ""
+  ha_token: ""
+schema:
+  pose_model: list(lite|full|heavy)
+  dry_run: bool
+  ha_url: str?
+  ha_token: password?

@@ -36,8 +36,11 @@ class ThreeClapDetector:
         self._noise_floor: float = 0.008
         self._prev_rms: float = 0.008
         self._clap_times: deque[float] = deque(maxlen=8)
+        self._clap_snrs: deque[float] = deque(maxlen=8)
         self._last_clap_ts: float = -999.0
         self._last_trigger_ts: float = -999.0
+        self._last_trigger_snr: float = 0.0
+        self._last_trigger_wall_ts: float = 0.0
         self._active_until_ts: float = 0.0
         self._active_clap_count: int | None = None
         self._latest_rms_db: float = -90.0
@@ -49,15 +52,20 @@ class ThreeClapDetector:
         self.cfg.required_claps = self._valid_counts[0]
         self.cfg.inference_window_sec = max(2.0, min(15.0, float(listen_window_sec)))
 
-    def _fire_trigger(self, count: int, now_sec: float) -> bool:
+    def _fire_trigger(self, count: int, now_sec: float, snr_samples: list[float] | None = None) -> bool:
         if (now_sec - self._last_trigger_ts) < self.cfg.cooldown_sec:
             self._clap_times.clear()
+            self._clap_snrs.clear()
             return False
         self._last_trigger_ts = now_sec
         self._active_until_ts = now_sec + self.cfg.inference_window_sec
         self._active_clap_count = count
+        snrs = snr_samples if snr_samples is not None else list(self._clap_snrs)
+        self._last_trigger_snr = round(float(max(snrs)) if snrs else 1.0, 3)
+        self._last_trigger_wall_ts = time.time()
         self._trigger_count += 1
         self._clap_times.clear()
+        self._clap_snrs.clear()
         return True
 
     def _check_settled_burst(self, now_sec: float) -> bool:
@@ -69,6 +77,7 @@ class ThreeClapDetector:
             return self._fire_trigger(count, now_sec)
         if elapsed > self.cfg.max_gap_sec:
             self._clap_times.clear()
+            self._clap_snrs.clear()
         return False
 
     def process_pcm(self, pcm_float: np.ndarray, now_sec: float) -> bool:
@@ -92,13 +101,16 @@ class ThreeClapDetector:
             self._last_clap_ts = now_sec
             if self._clap_times and (now_sec - self._clap_times[-1]) > self.cfg.max_gap_sec:
                 self._clap_times.clear()
+                self._clap_snrs.clear()
             self._clap_times.append(now_sec)
+            self._clap_snrs.append(rms / max(self._noise_floor, 1e-4))
 
             if len(self._clap_times) >= max_target:
                 recent = list(self._clap_times)[-max_target:]
+                recent_snrs = list(self._clap_snrs)[-max_target:]
                 max_total_span = self.cfg.max_gap_sec * (max_target - 1)
                 if (recent[-1] - recent[0]) <= max_total_span:
-                    triggered = self._fire_trigger(max_target, now_sec)
+                    triggered = self._fire_trigger(max_target, now_sec, recent_snrs)
         else:
             triggered = self._check_settled_burst(now_sec)
             # Freeze noise-floor adaptation during clap echo tails or above-threshold spikes
@@ -109,12 +121,22 @@ class ThreeClapDetector:
         self._prev_rms = rms
         return triggered
 
-    def trigger_manual_test(self, now_sec: float, clap_count: int | None = None) -> None:
+    def trigger_manual_test(self, now_sec: float, clap_count: int | None = None, snr: float = 10.0) -> None:
         self._last_trigger_ts = now_sec
+        self._last_trigger_snr = float(snr)
+        self._last_trigger_wall_ts = time.time()
         self._active_until_ts = now_sec + self.cfg.inference_window_sec
         self._active_clap_count = clap_count if clap_count is not None else self._valid_counts[0]
         self._trigger_count += 1
         self._clap_times.clear()
+        self._clap_snrs.clear()
+
+    def extend_window(self, extra_sec: float, now_sec: float) -> bool:
+        if now_sec <= self._active_until_ts:
+            clamped = max(1.0, min(15.0, float(extra_sec)))
+            self._active_until_ts = max(self._active_until_ts, now_sec + clamped)
+            return True
+        return False
 
     def is_inference_active(self, now_sec: float) -> bool:
         self._check_settled_burst(now_sec)
@@ -130,6 +152,7 @@ class ThreeClapDetector:
         self._active_until_ts = 0.0
         self._active_clap_count = None
         self._clap_times.clear()
+        self._clap_snrs.clear()
 
     def status(self, now_sec: float) -> dict[str, Any]:
         active = self.is_inference_active(now_sec)
@@ -147,6 +170,8 @@ class ThreeClapDetector:
             "listenWindowSec": self.cfg.inference_window_sec,
             "activeClapCount": self._active_clap_count if active else None,
             "triggerCount": self._trigger_count,
+            "lastTriggerSnr": self._last_trigger_snr,
+            "lastTriggerWallTs": self._last_trigger_wall_ts,
             "inferenceActive": active,
             "activeRemainingSec": round(max(0.0, self._active_until_ts - now_sec), 2),
         }
@@ -299,10 +324,16 @@ class AudioMonitorThread:
             self.detector.configure(valid_counts, listen_window_sec)
         return self.status()
 
-    def trigger_test(self, clap_count: int | None = None) -> dict[str, Any]:
+    def trigger_test(self, clap_count: int | None = None, snr: float = 10.0) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            self.detector.trigger_manual_test(now, clap_count=clap_count)
+            self.detector.trigger_manual_test(now, clap_count=clap_count, snr=snr)
+        return self.status()
+
+    def extend_window(self, extra_sec: float = 3.5) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            self.detector.extend_window(extra_sec, now)
         return self.status()
 
     def inference_state(self) -> tuple[bool, int | None]:

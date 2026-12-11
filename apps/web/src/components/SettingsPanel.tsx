@@ -13,7 +13,7 @@ import {
   Upload,
   Zap,
 } from 'lucide-react';
-import type { RoomConfig, TelemetryFrame } from '@smartlytze/contracts';
+import type { FloorConfig, TelemetryFrame } from '@smartlytze/contracts';
 
 export interface HaLightOption {
   entityId: string;
@@ -30,26 +30,26 @@ interface ReplaySummary {
 }
 
 interface Props {
-  room: RoomConfig;
+  floor: FloorConfig;
   selectedCameraId: string | null;
   liveTelemetry: TelemetryFrame | null;
   haLights: HaLightOption[];
   onRefreshHaLights: () => Promise<void>;
-  onUpdateRoom: (patch: Partial<RoomConfig>) => void;
-  onExportRoom: () => void;
-  onImportRoom: (e: ChangeEvent<HTMLInputElement>) => void;
+  onUpdateFloor: (patch: Partial<FloorConfig>) => void;
+  onExportFloor: () => void;
+  onImportFloor: (e: ChangeEvent<HTMLInputElement>) => void;
   onReplayFrame: (frame: TelemetryFrame | null) => void;
 }
 
 export function SettingsPanel({
-  room,
+  floor,
   selectedCameraId,
   liveTelemetry,
   haLights,
   onRefreshHaLights,
-  onUpdateRoom,
-  onExportRoom,
-  onImportRoom,
+  onUpdateFloor,
+  onExportFloor,
+  onImportFloor,
   onReplayFrame,
 }: Props) {
   const [haBaseUrl, setHaBaseUrl] = useState('http://homeassistant.local:8123');
@@ -57,7 +57,7 @@ export function SettingsPanel({
   const [showHaToken, setShowHaToken] = useState(false);
   const [hasToken, setHasToken] = useState(false);
   const [haStatus, setHaStatus] = useState<{ ok: boolean; text: string } | null>(null);
-  const [testEntityId, setTestEntityId] = useState(room.lights[0]?.entityId ?? '');
+  const [testEntityId, setTestEntityId] = useState(floor.lights[0]?.entityId ?? '');
   const [busyHa, setBusyHa] = useState(false);
 
   const [recording, setRecording] = useState(false);
@@ -210,7 +210,7 @@ export function SettingsPanel({
   };
 
   const handleTestToggle = async () => {
-    const target = testEntityId.trim() || room.lights[0]?.entityId;
+    const target = testEntityId.trim() || floor.lights[0]?.entityId;
     if (!target) return;
     setBusyHa(true);
     setHaStatus(null);
@@ -219,7 +219,7 @@ export function SettingsPanel({
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          roomId: room.roomId,
+          floorId: floor.floorId,
           entityId: target,
           action: 'toggle',
           forceLive: true,
@@ -258,8 +258,8 @@ export function SettingsPanel({
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            roomId: room.roomId,
-            cameraId: selectedCameraId ?? room.cameras[0]?.id ?? 'cam-sim-1',
+            roomId: floor.floorId,
+            cameraId: selectedCameraId ?? floor.cameras[0]?.id ?? 'cam-sim-1',
             frames: recordedFrames,
           }),
         });
@@ -373,37 +373,37 @@ export function SettingsPanel({
       <div className="card">
         <div className="card-title">
           <span>Light Control Safety Mode</span>
-          <span className={`pill ${room.dryRun ? 'warn' : 'ok'}`}>
-            {room.dryRun ? 'Safe Test Mode' : 'LIVE'}
+          <span className={`pill ${floor.dryRun ? 'warn' : 'ok'}`}>
+            {floor.dryRun ? 'Safe Test Mode' : 'LIVE'}
           </span>
         </div>
         <div className="segmented">
           <button
             type="button"
-            className={`seg-btn ${room.dryRun ? 'active' : ''}`}
-            onClick={() => onUpdateRoom({ dryRun: true })}
+            className={`seg-btn ${floor.dryRun ? 'active' : ''}`}
+            onClick={() => onUpdateFloor({ dryRun: true })}
           >
             Safe Test Mode (Dry-Run)
           </button>
           <button
             type="button"
-            className={`seg-btn ${!room.dryRun ? 'active' : ''}`}
+            className={`seg-btn ${!floor.dryRun ? 'active' : ''}`}
             onClick={() => {
-              if (!room.dryRun) return;
+              if (!floor.dryRun) return;
               if (
                 !hasToken &&
                 !window.confirm('Home Assistant token is not configured yet. Switch to Live Mode anyway?')
               ) {
                 return;
               }
-              onUpdateRoom({ dryRun: false });
+              onUpdateFloor({ dryRun: false });
             }}
           >
             Live Light Control
           </button>
         </div>
         <div className="muted">
-          {room.dryRun
+          {floor.dryRun
             ? 'Safe Test Mode logs which light would be controlled without switching real devices.'
             : 'Live Mode sends real Turn On / Turn Off / Toggle commands to Home Assistant.'}
         </div>
@@ -448,15 +448,15 @@ export function SettingsPanel({
 
       <div className="card">
         <div className="card-title">
-          <span>Room Backup &amp; Restore</span>
+          <span>Floor Backup &amp; Restore</span>
         </div>
         <div className="row">
-          <button className="btn" onClick={onExportRoom}>
-            <Download size={14} /> Export Room JSON
+          <button className="btn" onClick={onExportFloor}>
+            <Download size={14} /> Export Floor JSON
           </button>
           <label className="btn" style={{ cursor: 'pointer' }}>
-            <Upload size={14} /> Import Room JSON
-            <input type="file" accept="application/json" hidden onChange={onImportRoom} />
+            <Upload size={14} /> Import Floor JSON
+            <input type="file" accept="application/json" hidden onChange={onImportFloor} />
           </label>
         </div>
       </div>

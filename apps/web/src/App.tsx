@@ -2,24 +2,37 @@ import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   Box,
   Camera,
+  Layers,
   Lightbulb,
+  Map as MapIcon,
   Plus,
   Save,
   Settings,
   Sliders,
   Trash2,
 } from 'lucide-react';
-import type {
-  BoardWallPlacement,
-  CalibrationProfile,
-  CharucoBoardSpec,
-  LightActionMode,
-  LightFixture,
-  RoomConfig,
-  TelemetryFrame,
-  Vec3,
+import {
+  computeFloorBounds,
+  detectEnclosedRooms,
+  feetToMeters,
+  findRoomForPoint,
+  formatArea,
+  formatDistance,
+  metersToFeet,
+  polygonAreaAndCentroid,
+  type CalibrationProfile,
+  type CharucoBoardSpec,
+  type DisplayUnits,
+  type FloorConfig,
+  type LightActionMode,
+  type LightFixture,
+  type TelemetryFrame,
+  type Vec3,
+  type WallSegment,
+  type WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
 import { RoomViewport3D } from './components/RoomViewport3D';
+import { FloorplanBlueprint2D } from './components/FloorplanBlueprint2D';
 import { CameraFeedPanel } from './components/CameraFeedPanel';
 import { CalibrationWizard } from './components/CalibrationWizard';
 import { ControlPanel } from './components/ControlPanel';
@@ -29,9 +42,10 @@ import { NumberInput } from './components/NumberInput';
 type Tab = 'control' | 'room' | 'setup' | 'settings';
 type MobilePane = Tab | '3d';
 type SetupStep = 'cameras' | 'calibration';
+type ViewportMode = '2d' | '3d';
 
-interface RoomEntry {
-  room: RoomConfig;
+interface FloorEntry {
+  floor: FloorConfig;
   version: number;
 }
 
@@ -44,14 +58,17 @@ function makeShortId(prefix: string): string {
 }
 
 export function App() {
-  const [rooms, setRooms] = useState<RoomEntry[]>([]);
-  const [activeRoom, setActiveRoom] = useState<RoomConfig | null>(null);
-  const [roomVersion, setRoomVersion] = useState(1);
+  const [floors, setFloors] = useState<FloorEntry[]>([]);
+  const [activeFloor, setActiveFloor] = useState<FloorConfig | null>(null);
+  const [floorVersion, setFloorVersion] = useState(1);
   const [tab, setTab] = useState<Tab>('control');
   const [mobilePane, setMobilePane] = useState<MobilePane>('control');
   const [setupStep, setSetupStep] = useState<SetupStep>('cameras');
-  // Never select a light by default on load or room switch
+  const [viewportMode, setViewportMode] = useState<ViewportMode>('2d');
+
   const [selectedLightId, setSelectedLightId] = useState<string | null>(null);
+  const [selectedWallId, setSelectedWallId] = useState<string | null>(null);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [selectedCameraId, setSelectedCameraId] = useState<string | null>(null);
   const [calibrations, setCalibrations] = useState<CalibrationProfile[]>([]);
   const [haLights, setHaLights] = useState<HaLightOption[]>([]);
@@ -75,20 +92,7 @@ export function App() {
       dictionary: 'DICT_4X4_50',
     };
   });
-  const [wallPlacement, setWallPlacement] = useState<BoardWallPlacement>(() => {
-    try {
-      const raw = window.localStorage.getItem('smartlytze:wallPlacement');
-      if (raw) return JSON.parse(raw) as BoardWallPlacement;
-    } catch {
-      // Ignore storage errors
-    }
-    return {
-      wall: 'north_ymax',
-      horizontalFromCornerM: 1.2,
-      heightAboveFloorM: 1.0,
-      wallOffsetM: 0.005,
-    };
-  });
+  const [calibrationWallRef, setCalibrationWallRef] = useState<WallSegmentCalibrationRef | null>(null);
 
   useEffect(() => {
     try {
@@ -98,31 +102,23 @@ export function App() {
     }
   }, [boardSpec]);
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem('smartlytze:wallPlacement', JSON.stringify(wallPlacement));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [wallPlacement]);
-
   const [inferenceEnabled, setInferenceEnabled] = useState(true);
   const [clapGated, setClapGated] = useState(true);
   const [liveTelemetry, setLiveTelemetry] = useState<TelemetryFrame | null>(null);
   const [replayFrame, setReplayFrame] = useState<TelemetryFrame | null>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
   const saveSeqRef = useRef(0);
-  const activeRoomRef = useRef<RoomConfig | null>(null);
-  activeRoomRef.current = activeRoom;
+  const activeFloorRef = useRef<FloorConfig | null>(null);
+  activeFloorRef.current = activeFloor;
   const wsRef = useRef<WebSocket | null>(null);
   const inferenceRef = useRef(inferenceEnabled);
   inferenceRef.current = inferenceEnabled;
   const clapGatedRef = useRef(clapGated);
   clapGatedRef.current = clapGated;
 
-  const upsertRoomEntry = (entry: RoomEntry) => {
-    setRooms((prev) => {
-      const idx = prev.findIndex((r) => r.room.roomId === entry.room.roomId);
+  const upsertFloorEntry = (entry: FloorEntry) => {
+    setFloors((prev) => {
+      const idx = prev.findIndex((r) => r.floor.floorId === entry.floor.floorId);
       if (idx === -1) return [...prev, entry];
       return prev.map((r, i) => (i === idx ? entry : r));
     });
@@ -137,17 +133,17 @@ export function App() {
 
   useEffect(() => () => cancelPendingAutoSave(), []);
 
-  const scheduleAutoSave = (nextRoom: RoomConfig) => {
+  const scheduleAutoSave = (nextFloor: FloorConfig) => {
     cancelPendingAutoSave();
     const seq = ++saveSeqRef.current;
-    const targetRoomId = nextRoom.roomId;
+    const targetFloorId = nextFloor.floorId;
     autoSaveTimerRef.current = window.setTimeout(async () => {
       autoSaveTimerRef.current = null;
       try {
-        const res = await fetch(`/api/rooms/${encodeURIComponent(targetRoomId)}`, {
+        const res = await fetch(`/api/floors/${encodeURIComponent(targetFloorId)}`, {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(nextRoom),
+          body: JSON.stringify(nextFloor),
         });
         const data = await res.json();
         if (seq !== saveSeqRef.current) return;
@@ -158,9 +154,9 @@ export function App() {
           });
           return;
         }
-        upsertRoomEntry({ room: data.room, version: data.version });
-        if (activeRoomRef.current?.roomId === targetRoomId) {
-          setRoomVersion(data.version);
+        upsertFloorEntry({ floor: data.floor, version: data.version });
+        if (activeFloorRef.current?.floorId === targetFloorId) {
+          setFloorVersion(data.version);
           setSaveStatus({ text: `Saved v${data.version}`, isError: false });
         }
       } catch (err) {
@@ -183,28 +179,30 @@ export function App() {
     }
   };
 
-  const loadRooms = async (syncActiveRoom = false) => {
+  const loadFloors = async (syncActiveFloor = false) => {
     setBootError(null);
     try {
-      const rRes = await fetch('/api/rooms');
+      const rRes = await fetch('/api/floors');
       if (rRes.ok) {
         setApiOnline(true);
         const data = await rRes.json();
-        const loaded = (data.rooms as RoomEntry[]) ?? [];
-        setRooms(loaded);
-        if (loaded.length > 0 && !activeRoomRef.current) {
+        const loaded = (data.floors as FloorEntry[]) ?? [];
+        setFloors(loaded);
+        if (loaded.length > 0 && !activeFloorRef.current) {
           const first = loaded[0];
           const preferredCam =
-            first.room.cameras.find((c) => c.sourceType !== 'simulated') ?? first.room.cameras[0];
-          setActiveRoom(first.room);
-          setRoomVersion(first.version);
+            first.floor.cameras.find((c) => c.sourceType !== 'simulated') ?? first.floor.cameras[0];
+          setActiveFloor(first.floor);
+          setFloorVersion(first.version);
           setSelectedCameraId(preferredCam?.id ?? null);
           setSelectedLightId(null);
-        } else if (syncActiveRoom && activeRoomRef.current) {
-          const updated = loaded.find((x) => x.room.roomId === activeRoomRef.current?.roomId);
+          setSelectedWallId(null);
+          setSelectedRoomId(null);
+        } else if (syncActiveFloor && activeFloorRef.current) {
+          const updated = loaded.find((x) => x.floor.floorId === activeFloorRef.current?.floorId);
           if (updated) {
-            setActiveRoom(updated.room);
-            setRoomVersion(updated.version);
+            setActiveFloor(updated.floor);
+            setFloorVersion(updated.version);
           }
         }
       } else {
@@ -217,9 +215,9 @@ export function App() {
     }
   };
 
-  const loadCalibrations = async (roomId: string) => {
+  const loadCalibrations = async (floorId: string) => {
     try {
-      const res = await fetch(`/api/calibrations?roomId=${encodeURIComponent(roomId)}`);
+      const res = await fetch(`/api/calibrations?roomId=${encodeURIComponent(floorId)}`);
       if (res.ok) {
         const data = await res.json();
         setCalibrations(data.calibrations ?? []);
@@ -230,23 +228,33 @@ export function App() {
   };
 
   useEffect(() => {
-    void loadRooms();
+    void loadFloors();
     void refreshHaLights();
   }, []);
 
   useEffect(() => {
-    if (activeRoom) {
-      void loadCalibrations(activeRoom.roomId);
+    if (activeFloor) {
+      void loadCalibrations(activeFloor.floorId);
+      const firstWall = activeFloor.walls.find((w) => w.kind === 'wall');
+      if (firstWall && (!calibrationWallRef || !activeFloor.walls.some((w) => w.id === calibrationWallRef.wallId))) {
+        setCalibrationWallRef({
+          wallId: firstWall.id,
+          flipSide: false,
+          horizontalFromCornerM: 0.5,
+          heightAboveFloorM: 1.0,
+          wallOffsetM: 0.005,
+        });
+      }
     }
-  }, [activeRoom?.roomId]);
+  }, [activeFloor?.floorId]);
 
-  // Persistent telemetry WebSocket with exponential-backoff reconnection
-  const activeRoomId = activeRoom?.roomId ?? null;
-  const fallbackCamId = activeRoom?.cameras[0]?.id ?? null;
+  // Persistent telemetry WebSocket
+  const activeFloorId = activeFloor?.floorId ?? null;
+  const fallbackCamId = activeFloor?.cameras[0]?.id ?? null;
   const effectiveCamId = selectedCameraId ?? fallbackCamId ?? 'cam-sim-1';
 
   useEffect(() => {
-    if (!activeRoomId) return;
+    if (!activeFloorId) return;
     setLiveTelemetry(null);
     let closed = false;
     let retryMs = 1000;
@@ -256,7 +264,7 @@ export function App() {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(
-        `${proto}//${window.location.host}/ws/telemetry?roomId=${encodeURIComponent(activeRoomId)}&cameraId=${encodeURIComponent(effectiveCamId)}&inference=${inferenceRef.current ? '1' : '0'}&clapGated=${clapGatedRef.current ? '1' : '0'}`,
+        `${proto}//${window.location.host}/ws/telemetry?floorId=${encodeURIComponent(activeFloorId)}&cameraId=${encodeURIComponent(effectiveCamId)}&inference=${inferenceRef.current ? '1' : '0'}&clapGated=${clapGatedRef.current ? '1' : '0'}`,
       );
       wsRef.current = ws;
 
@@ -295,7 +303,6 @@ export function App() {
       };
     };
 
-    // Defer by one tick so React StrictMode's double-mount doesn't abort an in-flight WS handshake
     reconnectTimer = window.setTimeout(connect, 0);
 
     const onPageHide = () => {
@@ -321,9 +328,8 @@ export function App() {
         }
       }
     };
-  }, [activeRoomId, effectiveCamId]);
+  }, [activeFloorId, effectiveCamId]);
 
-  // Send live inference/clapGated toggles over the open socket without tearing down WS
   useEffect(() => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -331,28 +337,28 @@ export function App() {
     }
   }, [inferenceEnabled, clapGated]);
 
-  const mutateActiveRoom = (updater: (prev: RoomConfig) => RoomConfig) => {
-    const current = activeRoomRef.current;
+  const mutateActiveFloor = (updater: (prev: FloorConfig) => FloorConfig) => {
+    const current = activeFloorRef.current;
     if (!current) return;
-    const nextRoom = updater(current);
-    activeRoomRef.current = nextRoom;
-    setActiveRoom(nextRoom);
-    scheduleAutoSave(nextRoom);
+    const nextFloor = updater(current);
+    activeFloorRef.current = nextFloor;
+    setActiveFloor(nextFloor);
+    scheduleAutoSave(nextFloor);
   };
 
-  const updateRoom = (patch: Partial<RoomConfig>) => {
-    mutateActiveRoom((prev) => ({ ...prev, ...patch }));
+  const updateFloor = (patch: Partial<FloorConfig>) => {
+    mutateActiveFloor((prev) => ({ ...prev, ...patch }));
   };
 
-  const saveRoomNow = async (roomToSave: RoomConfig): Promise<boolean> => {
+  const saveFloorNow = async (floorToSave: FloorConfig): Promise<boolean> => {
     cancelPendingAutoSave();
     const seq = ++saveSeqRef.current;
     setSaveStatus(null);
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomToSave.roomId)}`, {
+      const res = await fetch(`/api/floors/${encodeURIComponent(floorToSave.floorId)}`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(roomToSave),
+        body: JSON.stringify(floorToSave),
       });
       const data = await res.json();
       if (seq !== saveSeqRef.current) return false;
@@ -363,9 +369,9 @@ export function App() {
         });
         return false;
       }
-      setActiveRoom(data.room);
-      setRoomVersion(data.version);
-      upsertRoomEntry({ room: data.room, version: data.version });
+      setActiveFloor(data.floor);
+      setFloorVersion(data.version);
+      upsertFloorEntry({ floor: data.floor, version: data.version });
       setSaveStatus({ text: `Saved v${data.version}`, isError: false });
       return true;
     } catch (err) {
@@ -374,15 +380,26 @@ export function App() {
     }
   };
 
-  const addNewRoom = async () => {
-    const id = makeShortId('room');
-    const newRoom: RoomConfig = {
-      schemaVersion: 1,
-      roomId: id,
-      name: `New Room (${id.slice(-4)})`,
-      units: 'm',
+  const addNewFloor = async () => {
+    const nameInput = window.prompt('Name for new floor (e.g. Basement, 2nd Floor):', `Floor ${floors.length + 1}`);
+    if (!nameInput || !nameInput.trim()) return;
+    const id = makeShortId('floor');
+    const walls: WallSegment[] = [
+      { id: 'w-1', a: [0, 0], b: [5.0, 0], kind: 'wall', blocking: 'pass_through', heightM: null },
+      { id: 'w-2', a: [5.0, 0], b: [5.0, 4.0], kind: 'wall', blocking: 'pass_through', heightM: null },
+      { id: 'w-3', a: [5.0, 4.0], b: [0, 4.0], kind: 'wall', blocking: 'pass_through', heightM: null },
+      { id: 'w-4', a: [0, 4.0], b: [0, 0], kind: 'wall', blocking: 'pass_through', heightM: null },
+    ];
+    const newFloor: FloorConfig = {
+      schemaVersion: 2,
+      floorId: id,
+      name: nameInput.trim(),
+      units: activeFloor?.units ?? 'm',
       axes: 'right-handed-z-up',
-      dimensions: [4.2, 3.6, 2.45],
+      defaultCeilingHeightM: 2.5,
+      walls,
+      rooms: detectEnclosedRooms(walls, []),
+      backdrop: null,
       cameras: [
         {
           id: `cam-${id}`,
@@ -400,6 +417,8 @@ export function App() {
       clapCount: 3,
       listenWindowSec: 5,
       clapAction: 'toggle',
+      multiPointMode: false,
+      multiPointExtendSec: 3.5,
       minElbowAngleDeg: 35,
       minForearmPitchDeg: -35,
       minForearmLengthM: 0.06,
@@ -407,42 +426,64 @@ export function App() {
       dwellFrames: 4,
       dryRun: true,
     };
-    const ok = await saveRoomNow(newRoom);
+    const ok = await saveFloorNow(newFloor);
     if (ok) {
-      setSelectedCameraId(newRoom.cameras[0].id);
+      setSelectedCameraId(newFloor.cameras[0].id);
       setSelectedLightId(null);
+      setSelectedWallId(null);
+      setSelectedRoomId(null);
     }
   };
 
-  const addLight = () => {
-    const current = activeRoomRef.current;
+  const deleteActiveFloor = async () => {
+    if (!activeFloor || floors.length <= 1) return;
+    if (!window.confirm(`Delete floor "${activeFloor.name}" and all its cameras/calibrations?`)) return;
+    const res = await fetch(`/api/floors/${encodeURIComponent(activeFloor.floorId)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      const remaining = floors.filter((f) => f.floor.floorId !== activeFloor.floorId);
+      setFloors(remaining);
+      if (remaining[0]) {
+        setActiveFloor(remaining[0].floor);
+        setFloorVersion(remaining[0].version);
+        setSelectedCameraId(remaining[0].floor.cameras[0]?.id ?? null);
+        setSelectedLightId(null);
+        setSelectedWallId(null);
+      }
+    }
+  };
+
+  const addLightAt = (x?: number, y?: number, z?: number) => {
+    const current = activeFloorRef.current;
     if (!current) return;
+    const bounds = computeFloorBounds(current.walls, current.rooms, current.lights, current.defaultCeilingHeightM);
+    const lx = x ?? Number(bounds.centerX.toFixed(2));
+    const ly = y ?? Number(bounds.centerY.toFixed(2));
+    const lz = z ?? Number((current.defaultCeilingHeightM - 0.1).toFixed(2));
+
     const id = makeShortId('light');
     const defaultEntity =
       haLights[0]?.entityId ??
-      `light.${current.roomId.replace(/-/g, '_')}_${current.lights.length + 1}`;
+      `light.${current.floorId.replace(/-/g, '_')}_${current.lights.length + 1}`;
     const nextLight: LightFixture = {
       id,
       name: `Light ${current.lights.length + 1}`,
       entityId: defaultEntity,
       shape: 'sphere',
-      center: [
-        Number((current.dimensions[0] / 2).toFixed(2)),
-        Number((current.dimensions[1] / 2).toFixed(2)),
-        Number((current.dimensions[2] - 0.1).toFixed(2)),
-      ],
+      center: [lx, ly, lz],
       radius: 0.22,
       size: [0.45, 0.35, 0.2],
       enabled: true,
       actionOverride: null,
       clapCountOverride: null,
     };
-    mutateActiveRoom((prev) => ({ ...prev, lights: [...prev.lights, nextLight] }));
+    mutateActiveFloor((prev) => ({ ...prev, lights: [...prev.lights, nextLight] }));
     setSelectedLightId(id);
   };
 
   const updateLight = (id: string, patchOrFn: Partial<LightFixture> | ((prev: LightFixture) => LightFixture)) => {
-    mutateActiveRoom((prev) => ({
+    mutateActiveFloor((prev) => ({
       ...prev,
       lights: prev.lights.map((l) =>
         l.id === id
@@ -456,7 +497,7 @@ export function App() {
 
   const deleteLight = (light: LightFixture) => {
     if (!window.confirm(`Delete light "${light.name}" (${light.entityId})?`)) return;
-    mutateActiveRoom((prev) => ({
+    mutateActiveFloor((prev) => ({
       ...prev,
       lights: prev.lights.filter((l) => l.id !== light.id),
     }));
@@ -471,24 +512,24 @@ export function App() {
     updateLight(id, patch);
   };
 
-  const exportRoomJson = () => {
-    if (!activeRoom) return;
-    const blob = new Blob([JSON.stringify(activeRoom, null, 2)], { type: 'application/json' });
+  const exportFloorJson = () => {
+    if (!activeFloor) return;
+    const blob = new Blob([JSON.stringify(activeFloor, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${activeRoom.roomId}.json`;
+    a.download = `${activeFloor.floorId}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const importRoomJson = async (e: ChangeEvent<HTMLInputElement>) => {
+  const importFloorJson = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
       const text = await file.text();
-      JSON.parse(text); // Validate JSON before sending
-      const res = await fetch('/api/rooms/import', {
+      JSON.parse(text);
+      const res = await fetch('/api/floors/import', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: text,
@@ -502,23 +543,24 @@ export function App() {
         return;
       }
       cancelPendingAutoSave();
-      const imported = data.room as RoomConfig;
+      const imported = data.floor as FloorConfig;
       const prefCam =
         imported.cameras.find((c) => c.sourceType !== 'simulated') ?? imported.cameras[0];
-      setActiveRoom(imported);
-      setRoomVersion(data.version);
+      setActiveFloor(imported);
+      setFloorVersion(data.version);
       setSelectedCameraId(prefCam?.id ?? null);
       setSelectedLightId(null);
-      upsertRoomEntry({ room: imported, version: data.version });
+      setSelectedWallId(null);
+      upsertFloorEntry({ floor: imported, version: data.version });
       setSaveStatus({ text: `Imported "${imported.name}" (v${data.version})`, isError: false });
     } catch (err) {
-      setSaveStatus({ text: `Invalid room JSON: ${String(err)}`, isError: true });
+      setSaveStatus({ text: `Invalid floor JSON: ${String(err)}`, isError: true });
     } finally {
       e.target.value = '';
     }
   };
 
-  if (!activeRoom) {
+  if (!activeFloor) {
     return (
       <div className="app-shell" style={{ alignItems: 'center', justifyContent: 'center', padding: 20 }}>
         <div className="card" style={{ maxWidth: 420, width: '100%' }}>
@@ -531,7 +573,7 @@ export function App() {
               <div className="muted">
                 Ensure <code>npm run dev:api</code> is running, then click Retry.
               </div>
-              <button className="btn primary" onClick={() => void loadRooms()}>
+              <button className="btn primary" onClick={() => void loadFloors()}>
                 Retry Connection
               </button>
             </>
@@ -541,16 +583,73 @@ export function App() {
     );
   }
 
-  const selectedLight = activeRoom.lights.find((l) => l.id === selectedLightId) ?? null;
+  const selectedLight = activeFloor.lights.find((l) => l.id === selectedLightId) ?? null;
+  const selectedWall = activeFloor.walls.find((w) => w.id === selectedWallId) ?? null;
+  const isImperial = activeFloor.units === 'ft';
+
+  const toDisp = (meters: number) => (isImperial ? Number(metersToFeet(meters).toFixed(3)) : meters);
+  const fromDisp = (val: number) => (isImperial ? Number(feetToMeters(val).toFixed(4)) : val);
+  const unitSuffix = isImperial ? 'ft' : 'm';
 
   const entityCounts = new Map<string, number>();
-  for (const l of activeRoom.lights) {
+  for (const l of activeFloor.lights) {
     entityCounts.set(l.entityId, (entityCounts.get(l.entityId) ?? 0) + 1);
+  }
+
+  // Group lights by containing auto-detected room
+  const lightsByRoom = new Map<string, LightFixture[]>();
+  const unassignedLights: LightFixture[] = [];
+  for (const l of activeFloor.lights) {
+    const r = findRoomForPoint([l.center[0], l.center[1]], activeFloor.rooms);
+    if (r) {
+      if (!lightsByRoom.has(r.id)) lightsByRoom.set(r.id, []);
+      lightsByRoom.get(r.id)!.push(l);
+    } else {
+      unassignedLights.push(l);
+    }
   }
 
   const selectTab = (next: Tab) => {
     setTab(next);
     setMobilePane(next);
+  };
+
+  const renderLightItem = (light: LightFixture) => {
+    const sharedCount = entityCounts.get(light.entityId) ?? 1;
+    return (
+      <div
+        key={light.id}
+        className={`list-item ${selectedLightId === light.id ? 'selected' : ''}`}
+        style={light.enabled ? undefined : { opacity: 0.6 }}
+        onClick={() => setSelectedLightId((prev) => (prev === light.id ? null : light.id))}
+      >
+        <div className="row" style={{ minWidth: 0, flex: 1 }}>
+          <Lightbulb size={15} color={light.enabled ? '#facc15' : '#64748b'} style={{ flexShrink: 0 }} />
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>
+              {light.name} {!light.enabled && <span className="muted">(disabled)</span>}
+            </div>
+            <div className="muted mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {light.entityId}
+              {sharedCount > 1 ? ` (shared ×${sharedCount})` : ''}
+              {light.clapCountOverride ? ` • ${light.clapCountOverride} claps` : ''}
+              {light.actionOverride ? ` • ${light.actionOverride}` : ''}
+            </div>
+          </div>
+        </div>
+        <button
+          className="btn danger"
+          style={{ flexShrink: 0 }}
+          title={`Delete ${light.name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            deleteLight(light);
+          }}
+        >
+          <Trash2 size={14} />
+        </button>
+      </div>
+    );
   };
 
   return (
@@ -560,38 +659,53 @@ export function App() {
           <span className={`brand-dot ${apiOnline ? '' : 'offline'}`} />
           <span className="brand-title">SmartLytze</span>
           <span className={`pill ${apiOnline ? 'ok' : 'err'} api-pill`}>
-            {apiOnline ? `Ready • v${roomVersion}` : 'Offline'}
+            {apiOnline ? `Ready • v${floorVersion}` : 'Offline'}
           </span>
         </div>
 
         <div className="row room-switcher">
           <select
             className="room-select"
-            value={activeRoom.roomId}
+            value={activeFloor.floorId}
             onChange={(e) => {
-              const found = rooms.find((r) => r.room.roomId === e.target.value);
+              const found = floors.find((r) => r.floor.floorId === e.target.value);
               if (found) {
                 cancelPendingAutoSave();
                 const prefCam =
-                  found.room.cameras.find((c) => c.sourceType !== 'simulated') ??
-                  found.room.cameras[0];
-                setActiveRoom(found.room);
-                setRoomVersion(found.version);
+                  found.floor.cameras.find((c) => c.sourceType !== 'simulated') ??
+                  found.floor.cameras[0];
+                setActiveFloor(found.floor);
+                setFloorVersion(found.version);
                 setSelectedCameraId(prefCam?.id ?? null);
                 setSelectedLightId(null);
+                setSelectedWallId(null);
+                setSelectedRoomId(null);
                 setSaveStatus(null);
               }
             }}
           >
-            {rooms.map(({ room: r }) => (
-              <option key={r.roomId} value={r.roomId}>
-                {r.name} ({r.dimensions.join('×')}m)
+            {floors.map(({ floor: fl }) => (
+              <option key={fl.floorId} value={fl.floorId}>
+                {fl.name} ({fl.rooms.length} rooms • {fl.lights.length} lights)
               </option>
             ))}
           </select>
-          <button className="btn new-room-btn" onClick={() => void addNewRoom()} title="New Room">
-            <Plus size={15} /> <span className="hide-mobile">New Room</span>
+          <button className="btn new-room-btn" onClick={() => void addNewFloor()} title="New Floor">
+            <Plus size={15} /> <span className="hide-mobile">New Floor</span>
           </button>
+          <div className="segmented" style={{ display: 'inline-grid', padding: 2 }}>
+            {(['m', 'ft'] as DisplayUnits[]).map((u) => (
+              <button
+                key={u}
+                type="button"
+                className={`seg-btn ${activeFloor.units === u ? 'active' : ''}`}
+                style={{ padding: '4px 8px', fontSize: 12 }}
+                onClick={() => updateFloor({ units: u })}
+              >
+                {u}
+              </button>
+            ))}
+          </div>
         </div>
 
         <nav className="tabs desktop-tabs">
@@ -605,7 +719,7 @@ export function App() {
             className={`tab-btn ${tab === 'room' ? 'active' : ''}`}
             onClick={() => selectTab('room')}
           >
-            <Lightbulb size={15} /> Room &amp; Lights
+            <Layers size={15} /> Floor &amp; Lights
           </button>
           <button
             className={`tab-btn ${tab === 'setup' ? 'active' : ''}`}
@@ -624,93 +738,283 @@ export function App() {
 
       <main className="main-grid">
         <section className="viewport-pane">
-          <RoomViewport3D
-            room={activeRoom}
-            selectedLightId={selectedLightId}
-            selectedCameraId={selectedCameraId}
-            onSelectLight={setSelectedLightId}
-            onMoveLight={handleMoveLight}
-            onResizeLight={handleResizeLight}
-            calibrations={calibrations}
-            boardSpec={boardSpec}
-            wallPlacement={wallPlacement}
-            showBoardPreview={tab === 'setup' && setupStep === 'calibration'}
-            telemetry={replayFrame ?? liveTelemetry}
-          />
+          <div className="viewport-mode-bar">
+            <button
+              type="button"
+              className={`seg-btn ${viewportMode === '2d' ? 'active' : ''}`}
+              style={{ padding: '5px 12px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              onClick={() => setViewportMode('2d')}
+            >
+              <MapIcon size={13} /> 2D Blueprint
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${viewportMode === '3d' ? 'active' : ''}`}
+              style={{ padding: '5px 12px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              onClick={() => setViewportMode('3d')}
+            >
+              <Box size={13} /> 3D View
+            </button>
+          </div>
+
+          {viewportMode === '2d' ? (
+            <FloorplanBlueprint2D
+              floor={activeFloor}
+              calibrations={calibrations}
+              selectedWallId={selectedWallId}
+              selectedRoomId={selectedRoomId}
+              selectedLightId={selectedLightId}
+              selectedCameraId={selectedCameraId}
+              calibrationMode={tab === 'setup' && setupStep === 'calibration'}
+              calibrationWallRef={calibrationWallRef}
+              telemetry={replayFrame ?? liveTelemetry}
+              onUpdateFloor={mutateActiveFloor}
+              onSelectWall={setSelectedWallId}
+              onSelectRoom={setSelectedRoomId}
+              onSelectLight={setSelectedLightId}
+              onSelectCamera={setSelectedCameraId}
+              onChangeCalibrationWallRef={setCalibrationWallRef}
+              onAddLightAt={(x, y, z) => addLightAt(x, y, z)}
+            />
+          ) : (
+            <RoomViewport3D
+              floor={activeFloor}
+              selectedLightId={selectedLightId}
+              selectedWallId={selectedWallId}
+              selectedCameraId={selectedCameraId}
+              onSelectLight={setSelectedLightId}
+              onMoveLight={handleMoveLight}
+              onResizeLight={handleResizeLight}
+              calibrations={calibrations}
+              boardSpec={boardSpec}
+              wallRef={calibrationWallRef}
+              showBoardPreview={tab === 'setup' && setupStep === 'calibration'}
+              telemetry={replayFrame ?? liveTelemetry}
+            />
+          )}
         </section>
 
         <aside className="sidebar-pane">
           {tab === 'control' && (
             <ControlPanel
-              room={activeRoom}
+              floor={activeFloor}
               selectedCameraId={selectedCameraId}
               liveTelemetry={liveTelemetry}
               inferenceEnabled={inferenceEnabled}
               onToggleInference={setInferenceEnabled}
               clapGated={clapGated}
               onToggleClapGated={setClapGated}
-              onUpdateRoom={updateRoom}
+              onUpdateFloor={updateFloor}
             />
           )}
 
           {tab === 'room' && (
             <>
+              {/* Auto-Detected Rooms */}
               <div className="card">
                 <div className="card-title">
-                  <span>Lights in Room ({activeRoom.lights.length})</span>
-                  <button className="btn primary" onClick={addLight}>
+                  <span>Detected Rooms ({activeFloor.rooms.length})</span>
+                  <button
+                    className="btn"
+                    style={{ padding: '4px 9px', fontSize: 12 }}
+                    onClick={() =>
+                      mutateActiveFloor((prev) => ({
+                        ...prev,
+                        rooms: detectEnclosedRooms(prev.walls, prev.rooms),
+                      }))
+                    }
+                  >
+                    Re-detect
+                  </button>
+                </div>
+                {activeFloor.rooms.length === 0 ? (
+                  <div className="muted">
+                    Draw closed walls (or use <b>Room Box</b> / <b>Divider</b> in the 2D Blueprint) to
+                    auto-detect named rooms.
+                  </div>
+                ) : (
+                  activeFloor.rooms.map((r) => {
+                    const { area } = polygonAreaAndCentroid(r.polygon);
+                    const count = lightsByRoom.get(r.id)?.length ?? 0;
+                    return (
+                      <div
+                        key={r.id}
+                        className={`list-item ${selectedRoomId === r.id ? 'selected' : ''}`}
+                        onClick={() => setSelectedRoomId((prev) => (prev === r.id ? null : r.id))}
+                      >
+                        <div className="row" style={{ flex: 1, minWidth: 0, flexWrap: 'nowrap' }}>
+                          <input
+                            type="color"
+                            value={r.color}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              mutateActiveFloor((prev) => ({
+                                ...prev,
+                                rooms: prev.rooms.map((rm) =>
+                                  rm.id === r.id ? { ...rm, color: e.target.value } : rm,
+                                ),
+                              }))
+                            }
+                            style={{ width: 26, height: 26, padding: 1, minHeight: 26, flexShrink: 0 }}
+                          />
+                          <input
+                            value={r.name}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              mutateActiveFloor((prev) => ({
+                                ...prev,
+                                rooms: prev.rooms.map((rm) =>
+                                  rm.id === r.id ? { ...rm, name: e.target.value } : rm,
+                                ),
+                              }))
+                            }
+                            style={{ flex: 1, minWidth: 0, padding: '4px 7px' }}
+                          />
+                        </div>
+                        <span className="muted mono" style={{ flexShrink: 0 }}>
+                          {formatArea(area, activeFloor.units)} • {count}L
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Selected Wall Inspector */}
+              {selectedWall && (
+                <div className="card" style={{ borderColor: 'var(--accent)' }}>
+                  <div className="card-title">
+                    <span>
+                      Selected {selectedWall.kind === 'divider' ? 'Divider' : 'Wall'} (
+                      {formatDistance(
+                        Math.hypot(
+                          selectedWall.b[0] - selectedWall.a[0],
+                          selectedWall.b[1] - selectedWall.a[1],
+                        ),
+                        activeFloor.units,
+                      )}
+                      )
+                    </span>
+                    <button className="btn" onClick={() => setSelectedWallId(null)}>Done</button>
+                  </div>
+                  <div className="grid-2">
+                    <label className="field">
+                      Type
+                      <select
+                        value={selectedWall.kind}
+                        onChange={(e) =>
+                          mutateActiveFloor((prev) => ({
+                            ...prev,
+                            walls: prev.walls.map((w) =>
+                              w.id === selectedWall.id
+                                ? { ...w, kind: e.target.value as 'wall' | 'divider' }
+                                : w,
+                            ),
+                          }))
+                        }
+                      >
+                        <option value="wall">Physical Wall</option>
+                        <option value="divider">Invisible Room Divider</option>
+                      </select>
+                    </label>
+                    {selectedWall.kind === 'wall' && (
+                      <label className="field">
+                        Pointing Behavior
+                        <select
+                          value={selectedWall.blocking}
+                          onChange={(e) =>
+                            mutateActiveFloor((prev) => ({
+                              ...prev,
+                              walls: prev.walls.map((w) =>
+                                w.id === selectedWall.id
+                                  ? { ...w, blocking: e.target.value as 'pass_through' | 'opaque' }
+                                  : w,
+                              ),
+                            }))
+                          }
+                        >
+                          <option value="pass_through">Pass-Through (Point Through)</option>
+                          <option value="opaque">Opaque (Blocks Pointing)</option>
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                  <div className="row">
+                    <label className="field" style={{ flex: 1 }}>
+                      Wall Label (optional)
+                      <input
+                        placeholder="e.g. North Kitchen Wall"
+                        value={selectedWall.label ?? ''}
+                        onChange={(e) =>
+                          mutateActiveFloor((prev) => ({
+                            ...prev,
+                            walls: prev.walls.map((w) =>
+                              w.id === selectedWall.id ? { ...w, label: e.target.value } : w,
+                            ),
+                          }))
+                        }
+                      />
+                    </label>
+                    <button
+                      className="btn danger"
+                      style={{ alignSelf: 'flex-end' }}
+                      onClick={() => {
+                        mutateActiveFloor((prev) => {
+                          const nextWalls = prev.walls.filter((w) => w.id !== selectedWall.id);
+                          return {
+                            ...prev,
+                            walls: nextWalls,
+                            rooms: detectEnclosedRooms(nextWalls, prev.rooms),
+                          };
+                        });
+                        setSelectedWallId(null);
+                      }}
+                    >
+                      <Trash2 size={14} /> Delete
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Lights Grouped by Room */}
+              <div className="card">
+                <div className="card-title">
+                  <span>Lights on {activeFloor.name} ({activeFloor.lights.length})</span>
+                  <button className="btn primary" onClick={() => addLightAt()}>
                     <Plus size={14} /> Add Light
                   </button>
                 </div>
                 <div className="muted">
-                  Click any light in the 3D box (or below) to <b>Move</b> or <b>Resize</b> it.
-                  Click empty space or press <code>Esc</code> to deselect. Multiple lights can share
-                  the same Home Assistant ID.
+                  Drag lights in <b>2D Blueprint</b> or <b>3D View</b>, or use <code>+ Light</code> tool to place directly inside any room.
                 </div>
 
-                {activeRoom.lights.length === 0 && (
-                  <div className="muted">No lights in this room yet. Click Add Light to place your first fixture.</div>
+                {activeFloor.lights.length === 0 && (
+                  <div className="muted">No lights on this floor yet.</div>
                 )}
 
-                {activeRoom.lights.map((light) => {
-                  const sharedCount = entityCounts.get(light.entityId) ?? 1;
+                {activeFloor.rooms.map((rm) => {
+                  const rmLights = lightsByRoom.get(rm.id) ?? [];
+                  if (rmLights.length === 0) return null;
                   return (
-                    <div
-                      key={light.id}
-                      className={`list-item ${selectedLightId === light.id ? 'selected' : ''}`}
-                      style={light.enabled ? undefined : { opacity: 0.6 }}
-                      onClick={() =>
-                        setSelectedLightId((prev) => (prev === light.id ? null : light.id))
-                      }
-                    >
-                      <div className="row" style={{ minWidth: 0, flex: 1 }}>
-                        <Lightbulb size={15} color={light.enabled ? '#facc15' : '#64748b'} style={{ flexShrink: 0 }} />
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 600, fontSize: 13 }}>
-                            {light.name} {!light.enabled && <span className="muted">(disabled)</span>}
-                          </div>
-                          <div className="muted mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {light.entityId}
-                            {sharedCount > 1 ? ` (shared ×${sharedCount})` : ''}
-                            {light.clapCountOverride ? ` • ${light.clapCountOverride} claps` : ''}
-                            {light.actionOverride ? ` • ${light.actionOverride}` : ''}
-                          </div>
-                        </div>
+                    <div key={rm.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div className="muted" style={{ fontWeight: 700, color: rm.color }}>
+                        {rm.name} ({rmLights.length})
                       </div>
-                      <button
-                        className="btn danger"
-                        style={{ flexShrink: 0 }}
-                        title={`Delete ${light.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          deleteLight(light);
-                        }}
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                      {rmLights.map(renderLightItem)}
                     </div>
                   );
                 })}
+
+                {unassignedLights.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {activeFloor.rooms.length > 0 && (
+                      <div className="muted" style={{ fontWeight: 700 }}>
+                        Unassigned / Open Area ({unassignedLights.length})
+                      </div>
+                    )}
+                    {unassignedLights.map(renderLightItem)}
+                  </div>
+                )}
 
                 {selectedLight && (() => {
                   const inHaList = haLights.some((h) => h.entityId === selectedLight.entityId);
@@ -816,7 +1120,7 @@ export function App() {
                             <NumberInput
                               min={0.05}
                               max={3}
-                              decimals={4}
+                              decimals={3}
                               value={selectedLight.radius ?? 0.22}
                               onChange={(val) => updateLight(selectedLight.id, { radius: val })}
                             />
@@ -827,49 +1131,49 @@ export function App() {
                       {selectedLight.shape === 'box' && (
                         <div className="grid-3">
                           <label className="field">
-                            <span style={{ color: '#f87171' }}>Width X (m)</span>
+                            <span style={{ color: '#f87171' }}>Width X ({unitSuffix})</span>
                             <NumberInput
-                              min={0.05}
-                              max={10}
-                              decimals={4}
+                              min={0.1}
+                              max={35}
+                              decimals={3}
                               accentColor="#ef4444"
-                              value={boxSize[0]}
+                              value={toDisp(boxSize[0])}
                               onChange={(val) =>
                                 updateLight(selectedLight.id, (prev) => {
                                   const sz = prev.size ?? [0.45, 0.35, 0.2];
-                                  return { ...prev, size: [val, sz[1], sz[2]] };
+                                  return { ...prev, size: [Math.max(0.05, fromDisp(val)), sz[1], sz[2]] };
                                 })
                               }
                             />
                           </label>
                           <label className="field">
-                            <span style={{ color: '#4ade80' }}>Depth Y (m)</span>
+                            <span style={{ color: '#4ade80' }}>Depth Y ({unitSuffix})</span>
                             <NumberInput
-                              min={0.05}
-                              max={10}
-                              decimals={4}
+                              min={0.1}
+                              max={35}
+                              decimals={3}
                               accentColor="#22c55e"
-                              value={boxSize[1]}
+                              value={toDisp(boxSize[1])}
                               onChange={(val) =>
                                 updateLight(selectedLight.id, (prev) => {
                                   const sz = prev.size ?? [0.45, 0.35, 0.2];
-                                  return { ...prev, size: [sz[0], val, sz[2]] };
+                                  return { ...prev, size: [sz[0], Math.max(0.05, fromDisp(val)), sz[2]] };
                                 })
                               }
                             />
                           </label>
                           <label className="field">
-                            <span style={{ color: '#60a5fa' }}>Height Z (m)</span>
+                            <span style={{ color: '#60a5fa' }}>Height Z ({unitSuffix})</span>
                             <NumberInput
-                              min={0.05}
-                              max={6}
-                              decimals={4}
+                              min={0.1}
+                              max={20}
+                              decimals={3}
                               accentColor="#3b82f6"
-                              value={boxSize[2]}
+                              value={toDisp(boxSize[2])}
                               onChange={(val) =>
                                 updateLight(selectedLight.id, (prev) => {
                                   const sz = prev.size ?? [0.45, 0.35, 0.2];
-                                  return { ...prev, size: [sz[0], sz[1], val] };
+                                  return { ...prev, size: [sz[0], sz[1], Math.max(0.05, fromDisp(val))] };
                                 })
                               }
                             />
@@ -879,43 +1183,43 @@ export function App() {
 
                       <div className="grid-3">
                         <label className="field">
-                          <span style={{ color: '#f87171' }}>Pos X (m)</span>
+                          <span style={{ color: '#f87171' }}>Pos X ({unitSuffix})</span>
                           <NumberInput
-                            decimals={4}
+                            decimals={3}
                             accentColor="#ef4444"
-                            value={selectedLight.center[0]}
+                            value={toDisp(selectedLight.center[0])}
                             onChange={(val) =>
                               updateLight(selectedLight.id, (prev) => ({
                                 ...prev,
-                                center: [val, prev.center[1], prev.center[2]],
+                                center: [fromDisp(val), prev.center[1], prev.center[2]],
                               }))
                             }
                           />
                         </label>
                         <label className="field">
-                          <span style={{ color: '#4ade80' }}>Pos Y (m)</span>
+                          <span style={{ color: '#4ade80' }}>Pos Y ({unitSuffix})</span>
                           <NumberInput
-                            decimals={4}
+                            decimals={3}
                             accentColor="#22c55e"
-                            value={selectedLight.center[1]}
+                            value={toDisp(selectedLight.center[1])}
                             onChange={(val) =>
                               updateLight(selectedLight.id, (prev) => ({
                                 ...prev,
-                                center: [prev.center[0], val, prev.center[2]],
+                                center: [prev.center[0], fromDisp(val), prev.center[2]],
                               }))
                             }
                           />
                         </label>
                         <label className="field">
-                          <span style={{ color: '#60a5fa' }}>Pos Z (m)</span>
+                          <span style={{ color: '#60a5fa' }}>Height Z ({unitSuffix})</span>
                           <NumberInput
-                            decimals={4}
+                            decimals={3}
                             accentColor="#3b82f6"
-                            value={selectedLight.center[2]}
+                            value={toDisp(selectedLight.center[2])}
                             onChange={(val) =>
                               updateLight(selectedLight.id, (prev) => ({
                                 ...prev,
-                                center: [prev.center[0], prev.center[1], val],
+                                center: [prev.center[0], prev.center[1], fromDisp(val)],
                               }))
                             }
                           />
@@ -937,7 +1241,7 @@ export function App() {
                             }
                           >
                             <option value="default">
-                              Use Room Default ({activeRoom.clapAction})
+                              Use Floor Default ({activeFloor.clapAction})
                             </option>
                             <option value="toggle">Toggle On/Off</option>
                             <option value="turn_on">Turn On Only</option>
@@ -961,7 +1265,7 @@ export function App() {
                             }
                           >
                             <option value="default">
-                              Use Room Default ({activeRoom.clapCount} claps)
+                              Use Floor Default ({activeFloor.clapCount} claps)
                             </option>
                             <option value="2">2 claps</option>
                             <option value="3">3 claps</option>
@@ -975,20 +1279,40 @@ export function App() {
                 })()}
               </div>
 
+              {/* Floor Settings */}
               <div className="card">
                 <div className="card-title">
-                  <span>Room Box Size (Meters)</span>
-                  <button className="btn primary" onClick={() => void saveRoomNow(activeRoom)}>
-                    <Save size={14} /> Save
-                  </button>
+                  <span>Floor Settings</span>
+                  <div className="row">
+                    {floors.length > 1 && (
+                      <button className="btn danger" onClick={() => void deleteActiveFloor()}>
+                        <Trash2 size={14} /> Delete Floor
+                      </button>
+                    )}
+                    <button className="btn primary" onClick={() => void saveFloorNow(activeFloor)}>
+                      <Save size={14} /> Save
+                    </button>
+                  </div>
                 </div>
 
-                <div className="grid-2">
+                <div className="grid-3">
                   <label className="field">
-                    Room Name
+                    Floor Name
                     <input
-                      value={activeRoom.name}
-                      onChange={(e) => updateRoom({ name: e.target.value })}
+                      value={activeFloor.name}
+                      onChange={(e) => updateFloor({ name: e.target.value })}
+                    />
+                  </label>
+                  <label className="field">
+                    Ceiling Height ({unitSuffix})
+                    <NumberInput
+                      min={isImperial ? 3.6 : 1.1}
+                      max={isImperial ? 32 : 10}
+                      decimals={2}
+                      value={toDisp(activeFloor.defaultCeilingHeightM)}
+                      onChange={(val) =>
+                        updateFloor({ defaultCeilingHeightM: Math.max(1.1, fromDisp(val)) })
+                      }
                     />
                   </label>
                   <label className="field">
@@ -997,59 +1321,8 @@ export function App() {
                       min={3}
                       max={45}
                       decimals={1}
-                      value={activeRoom.acceptanceHalfAngleDeg}
-                      onChange={(val) => updateRoom({ acceptanceHalfAngleDeg: val })}
-                    />
-                  </label>
-                </div>
-
-                <div className="grid-3">
-                  <label className="field">
-                    <span style={{ color: '#f87171', fontWeight: 600 }}>Length X (m)</span>
-                    <NumberInput
-                      min={0.6}
-                      max={30}
-                      decimals={4}
-                      accentColor="#ef4444"
-                      value={activeRoom.dimensions[0]}
-                      onChange={(val) =>
-                        mutateActiveRoom((prev) => ({
-                          ...prev,
-                          dimensions: [val, prev.dimensions[1], prev.dimensions[2]],
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span style={{ color: '#4ade80', fontWeight: 600 }}>Width Y (m)</span>
-                    <NumberInput
-                      min={0.6}
-                      max={30}
-                      decimals={4}
-                      accentColor="#22c55e"
-                      value={activeRoom.dimensions[1]}
-                      onChange={(val) =>
-                        mutateActiveRoom((prev) => ({
-                          ...prev,
-                          dimensions: [prev.dimensions[0], val, prev.dimensions[2]],
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span style={{ color: '#60a5fa', fontWeight: 600 }}>Height Z (m)</span>
-                    <NumberInput
-                      min={1.1}
-                      max={10}
-                      decimals={4}
-                      accentColor="#3b82f6"
-                      value={activeRoom.dimensions[2]}
-                      onChange={(val) =>
-                        mutateActiveRoom((prev) => ({
-                          ...prev,
-                          dimensions: [prev.dimensions[0], prev.dimensions[1], val],
-                        }))
-                      }
+                      value={activeFloor.acceptanceHalfAngleDeg}
+                      onChange={(val) => updateFloor({ acceptanceHalfAngleDeg: val })}
                     />
                   </label>
                 </div>
@@ -1084,14 +1357,14 @@ export function App() {
 
               {setupStep === 'cameras' ? (
                 <CameraFeedPanel
-                  room={activeRoom}
+                  floor={activeFloor}
                   selectedCameraId={selectedCameraId}
                   streamActive={mobilePane !== '3d'}
                   onSelectCamera={setSelectedCameraId}
-                  onRoomUpdated={(updated) => {
-                    setActiveRoom(updated);
-                    upsertRoomEntry({ room: updated, version: roomVersion + 1 });
-                    setRoomVersion((v) => v + 1);
+                  onFloorUpdated={(updated) => {
+                    setActiveFloor(updated);
+                    upsertFloorEntry({ floor: updated, version: floorVersion + 1 });
+                    setFloorVersion((v) => v + 1);
                     if (
                       selectedCameraId &&
                       !updated.cameras.some((c) => c.id === selectedCameraId)
@@ -1102,16 +1375,16 @@ export function App() {
                 />
               ) : (
                 <CalibrationWizard
-                  room={activeRoom}
+                  floor={activeFloor}
                   selectedCameraId={selectedCameraId}
                   calibrations={calibrations}
                   boardSpec={boardSpec}
                   onChangeBoardSpec={setBoardSpec}
-                  wallPlacement={wallPlacement}
-                  onChangeWallPlacement={setWallPlacement}
+                  wallRef={calibrationWallRef}
+                  onChangeWallRef={setCalibrationWallRef}
                   onCalibrationsUpdated={() => {
-                    void loadCalibrations(activeRoom.roomId);
-                    void loadRooms(true);
+                    void loadCalibrations(activeFloor.floorId);
+                    void loadFloors(true);
                   }}
                 />
               )}
@@ -1120,14 +1393,14 @@ export function App() {
 
           {tab === 'settings' && (
             <SettingsPanel
-              room={activeRoom}
+              floor={activeFloor}
               selectedCameraId={selectedCameraId}
               liveTelemetry={liveTelemetry}
               haLights={haLights}
               onRefreshHaLights={refreshHaLights}
-              onUpdateRoom={updateRoom}
-              onExportRoom={exportRoomJson}
-              onImportRoom={importRoomJson}
+              onUpdateFloor={updateFloor}
+              onExportFloor={exportFloorJson}
+              onImportFloor={importFloorJson}
               onReplayFrame={setReplayFrame}
             />
           )}
@@ -1139,8 +1412,8 @@ export function App() {
           className={`mobile-nav-btn ${mobilePane === '3d' ? 'active' : ''}`}
           onClick={() => setMobilePane('3d')}
         >
-          <Box size={18} />
-          <span>3D Box</span>
+          <MapIcon size={18} />
+          <span>Blueprint</span>
         </button>
         <button
           className={`mobile-nav-btn ${mobilePane === 'control' ? 'active' : ''}`}
@@ -1153,8 +1426,8 @@ export function App() {
           className={`mobile-nav-btn ${mobilePane === 'room' ? 'active' : ''}`}
           onClick={() => selectTab('room')}
         >
-          <Lightbulb size={18} />
-          <span>Room</span>
+          <Layers size={18} />
+          <span>Floor</span>
         </button>
         <button
           className={`mobile-nav-btn ${mobilePane === 'setup' ? 'active' : ''}`}

@@ -153,14 +153,17 @@ class ExtrinsicsSolveRequest(BaseModel):
     boardTopLeftRoom: list[float]
     rightDirRoom: list[float]
     upDirRoom: list[float]
-    roomDimensions: list[float]
+    roomDimensions: list[float] = Field(default_factory=lambda: [4.8, 3.9, 2.5])
+    floorBounds: list[float] | None = None
+    wireframeEdges: list[list[list[float]]] | None = None
     imageB64: str | None = None
 
 
 class TelemetryStepRequest(BaseModel):
     cameraId: str
     roomId: str
-    roomDimensions: list[float]
+    roomDimensions: list[float] = Field(default_factory=lambda: [4.8, 3.9, 2.5])
+    floorBounds: list[float] | None = None
     lights: list[dict[str, Any]]
     calibration: dict[str, Any] | None = None
     inferenceEnabled: bool = True
@@ -310,6 +313,18 @@ class AudioConfigRequest(BaseModel):
 
 class TestClapRequest(BaseModel):
     clapCount: int | None = Field(default=None, ge=2, le=5)
+    snr: float | None = Field(default=None, ge=0.1, le=200.0)
+
+
+class ExtendAudioRequest(BaseModel):
+    extraSec: float = Field(default=3.5, ge=1.0, le=15.0)
+
+
+@app.get("/audio/states")
+def get_all_audio_states() -> dict[str, Any]:
+    with registry_lock:
+        items = list(audio_monitors.items())
+    return {"cameras": {cid: mon.status() for cid, mon in items}}
 
 
 @app.post("/cameras/{camera_id}/audio/config")
@@ -330,7 +345,19 @@ def test_clap_trigger(camera_id: str, req: TestClapRequest | None = None) -> dic
         if not mon:
             mon = _create_audio_monitor(camera_id, None, False)
             audio_monitors[camera_id] = mon
-    return mon.trigger_test(clap_count=req.clapCount if req else None)
+    return mon.trigger_test(
+        clap_count=req.clapCount if req else None,
+        snr=req.snr if (req and req.snr is not None) else 10.0,
+    )
+
+
+@app.post("/cameras/{camera_id}/audio/extend")
+def extend_clap_window(camera_id: str, req: ExtendAudioRequest | None = None) -> dict[str, Any]:
+    with registry_lock:
+        mon = audio_monitors.get(camera_id)
+    if not mon:
+        return {"ok": False}
+    return mon.extend_window(req.extraSec if req else 3.5)
 
 
 @app.post("/cameras/{camera_id}/audio/consume")
@@ -592,6 +619,8 @@ def api_extrinsics_solve(req: ExtrinsicsSolveRequest) -> dict[str, Any]:
             req.rightDirRoom,
             req.upDirRoom,
             req.roomDimensions,
+            floor_bounds=req.floorBounds,
+            wireframe_edges=req.wireframeEdges,
         )
     except (ValueError, RuntimeError, cv2.error) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -603,7 +632,11 @@ class ExtrinsicsPointsSolveRequest(BaseModel):
     distCoeffs: list[float]
     imagePoints2d: list[list[float]]
     objectPoints3d: list[list[float]]
-    roomDimensions: list[float]
+    roomDimensions: list[float] = Field(default_factory=lambda: [4.8, 3.9, 2.5])
+    floorBounds: list[float] | None = None
+    wireframeEdges: list[list[list[float]]] | None = None
+    wallCenter: list[float] | None = None
+    wallNormal: list[float] | None = None
 
 
 @app.post("/calibration/extrinsics/solve-points")
@@ -621,6 +654,10 @@ def api_extrinsics_solve_points(req: ExtrinsicsPointsSolveRequest) -> dict[str, 
             req.cameraMatrix,
             req.distCoeffs,
             req.roomDimensions,
+            floor_bounds=req.floorBounds,
+            wireframe_edges=req.wireframeEdges,
+            wall_center=req.wallCenter,
+            wall_normal=req.wallNormal,
         )
     except (ValueError, RuntimeError, cv2.error) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -663,6 +700,7 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
             t_room_to_cam=ext.get("roomToCameraT") if ext else None,
             K_list=(req.calibration or {}).get("cameraMatrix"),
             dist_list=(req.calibration or {}).get("distCoeffs"),
+            floor_bounds=req.floorBounds,
         )
         return {
             **pose,
@@ -710,10 +748,16 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
             ext["roomToCameraR"],
             ext["roomToCameraT"],
             room_dimensions=req.roomDimensions,
+            floor_bounds=req.floorBounds,
         )
     else:
-        L, W, _ = req.roomDimensions
-        offset = np.array([L * 0.5, W * 0.5, 1.0], dtype=np.float64)
+        if req.floorBounds and len(req.floorBounds) >= 4:
+            cx = (float(req.floorBounds[0]) + float(req.floorBounds[2])) * 0.5
+            cy = (float(req.floorBounds[1]) + float(req.floorBounds[3])) * 0.5
+        else:
+            L, W, _ = req.roomDimensions
+            cx, cy = L * 0.5, W * 0.5
+        offset = np.array([cx, cy, 1.0], dtype=np.float64)
         room_lms = (np.array(det["hipRelativeLandmarks"], dtype=np.float64) + offset).tolist()
         method = "center_fallback"
 
