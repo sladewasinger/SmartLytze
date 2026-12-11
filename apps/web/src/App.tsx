@@ -31,6 +31,7 @@ import {
   type WallSegment,
   type WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
+import { apiUrl, wsUrl } from './api';
 import { RoomViewport3D } from './components/RoomViewport3D';
 import { FloorplanBlueprint2D } from './components/FloorplanBlueprint2D';
 import { CameraFeedPanel } from './components/CameraFeedPanel';
@@ -140,7 +141,7 @@ export function App() {
     autoSaveTimerRef.current = window.setTimeout(async () => {
       autoSaveTimerRef.current = null;
       try {
-        const res = await fetch(`/api/floors/${encodeURIComponent(targetFloorId)}`, {
+        const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(targetFloorId)}`), {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(nextFloor),
@@ -169,7 +170,7 @@ export function App() {
 
   const refreshHaLights = async () => {
     try {
-      const res = await fetch('/api/ha/lights');
+      const res = await fetch(apiUrl('/api/ha/lights'));
       if (res.ok) {
         const data = await res.json();
         setHaLights((data.lights as HaLightOption[]) ?? []);
@@ -182,7 +183,7 @@ export function App() {
   const loadFloors = async (syncActiveFloor = false) => {
     setBootError(null);
     try {
-      const rRes = await fetch('/api/floors');
+      const rRes = await fetch(apiUrl('/api/floors'));
       if (rRes.ok) {
         setApiOnline(true);
         const data = await rRes.json();
@@ -217,7 +218,7 @@ export function App() {
 
   const loadCalibrations = async (floorId: string) => {
     try {
-      const res = await fetch(`/api/calibrations?roomId=${encodeURIComponent(floorId)}`);
+      const res = await fetch(apiUrl(`/api/calibrations?roomId=${encodeURIComponent(floorId)}`));
       if (res.ok) {
         const data = await res.json();
         setCalibrations(data.calibrations ?? []);
@@ -262,9 +263,8 @@ export function App() {
 
     const connect = () => {
       if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(
-        `${proto}//${window.location.host}/ws/telemetry?floorId=${encodeURIComponent(activeFloorId)}&cameraId=${encodeURIComponent(effectiveCamId)}&inference=${inferenceRef.current ? '1' : '0'}&clapGated=${clapGatedRef.current ? '1' : '0'}`,
+        wsUrl(`/ws/telemetry?floorId=${encodeURIComponent(activeFloorId)}&cameraId=${encodeURIComponent(effectiveCamId)}&inference=${inferenceRef.current ? '1' : '0'}&clapGated=${clapGatedRef.current ? '1' : '0'}`),
       );
       wsRef.current = ws;
 
@@ -355,7 +355,7 @@ export function App() {
     const seq = ++saveSeqRef.current;
     setSaveStatus(null);
     try {
-      const res = await fetch(`/api/floors/${encodeURIComponent(floorToSave.floorId)}`, {
+      const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(floorToSave.floorId)}`), {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(floorToSave),
@@ -438,7 +438,7 @@ export function App() {
   const deleteActiveFloor = async () => {
     if (!activeFloor || floors.length <= 1) return;
     if (!window.confirm(`Delete floor "${activeFloor.name}" and all its cameras/calibrations?`)) return;
-    const res = await fetch(`/api/floors/${encodeURIComponent(activeFloor.floorId)}`, {
+    const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(activeFloor.floorId)}`), {
       method: 'DELETE',
     });
     if (res.ok) {
@@ -529,7 +529,7 @@ export function App() {
     try {
       const text = await file.text();
       JSON.parse(text);
-      const res = await fetch('/api/floors/import', {
+      const res = await fetch(apiUrl('/api/floors/import'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: text,

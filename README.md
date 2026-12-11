@@ -3,6 +3,7 @@
 Local 3D room modeling, ChArUco camera calibration, clap-activated MediaPipe pose tracking, and forearm pointing control for Home Assistant lights.
 
 Start with the full guides in [`docs/`](./docs/README.md):
+- [Home Assistant & Raspberry Pi installation guide](./docs/home-assistant-install.md)
 - [What SmartLytze is & how to set it up](./docs/overview.md)
 - [System architecture & data flow](./docs/architecture.md)
 - [Calibration, pose tracking & pointing math](./docs/calibration-and-pose.md)
@@ -17,8 +18,9 @@ Start with the full guides in [`docs/`](./docs/README.md):
 | [`apps/web/`](./apps/web/README.md) | Vite + React + Three.js 3D Room, Camera, Calibration & Control UI. |
 | [`services/vision/`](./services/vision/README.md) | Python 3.12 FastAPI + OpenCV + MediaPipe + FFmpeg vision & clap-audio worker. |
 | [`tests/`](./tests/README.md) | Python CV/audio unit tests and live API + vision E2E smoke test. |
+| [`ha-addon/`](./ha-addon/README.md) | Home Assistant OS local app manifest (`config.yaml`, `Dockerfile`, `run.sh`) — see the [HA Install Guide](./docs/home-assistant-install.md). |
 | [`configs/example-room.json`](./configs/example-room.json) | Sample room, camera, and light configuration. |
-| [`docker-compose.yml`](./docker-compose.yml) / [`.env.example`](./.env.example) | Containerized 3-service deployment and environment template. |
+| [`docker-compose.yml`](./docker-compose.yml) / [`.env.example`](./.env.example) | Single-container Docker deployment and environment template. |
 
 ## Quickstart
 

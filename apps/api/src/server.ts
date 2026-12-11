@@ -62,7 +62,7 @@ function isAllowedOrigin(origin: string | undefined): boolean {
     const u = new URL(origin);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
     const h = u.hostname.toLowerCase();
-    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local')) return true;
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local') || h.endsWith('.ui.nabu.casa')) return true;
     // Allow RFC1918 private LAN origins (for phone/tablet access on local Wi-Fi)
     if (
       /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h) ||
@@ -781,6 +781,7 @@ app.get('/api/cameras/:cameraId/stream.mjpeg', async (req, reply) => {
   if (!res.ok || !res.body) return reply.code(res.status).send('Stream unavailable');
   reply.header('content-type', res.headers.get('content-type') || 'multipart/x-mixed-replace; boundary=frame');
   reply.header('cache-control', 'no-store');
+  reply.header('x-accel-buffering', 'no');
   nodeStream = Readable.fromWeb(res.body as unknown as import('stream/web').ReadableStream);
   return reply.send(nodeStream);
 });

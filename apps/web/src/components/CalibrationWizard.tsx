@@ -14,6 +14,7 @@ import {
   findRoomForPoint,
   formatDistance,
 } from '@smartlytze/contracts';
+import { apiUrl } from '../api';
 import { NumberInput } from './NumberInput';
 
 /**
@@ -182,7 +183,7 @@ export function CalibrationWizard({
 
   const loadLensProfiles = async () => {
     try {
-      const res = await fetch('/api/lens-profiles');
+      const res = await fetch(apiUrl('/api/lens-profiles'));
       if (res.ok) {
         const data = await res.json();
         const profiles = (data.profiles as LensProfile[]) ?? [];
@@ -230,7 +231,7 @@ export function CalibrationWizard({
     if (!effectiveCalId) return;
     let cancelled = false;
 
-    fetch(`/api/calibrations/${encodeURIComponent(effectiveCalId)}/assets`)
+    fetch(apiUrl(`/api/calibrations/${encodeURIComponent(effectiveCalId)}/assets`))
       .then((res) => (res.ok ? res.json() : null))
       .then((assets) => {
         if (cancelled || !assets) return;
@@ -245,8 +246,8 @@ export function CalibrationWizard({
         });
         setSampleErrors(errMap);
 
-        setExtPreviewUrl(assets.extrinsicsPreviewUrl ?? null);
-        setSnapUrl(assets.wallSnapshotUrl ?? null);
+        setExtPreviewUrl(assets.extrinsicsPreviewUrl ? apiUrl(assets.extrinsicsPreviewUrl) : null);
+        setSnapUrl(assets.wallSnapshotUrl ? apiUrl(assets.wallSnapshotUrl) : null);
         setSnapError(false);
 
         if (
@@ -278,7 +279,7 @@ export function CalibrationWizard({
     };
   }, [effectiveCalId]);
 
-  const boardPngUrl = `/api/charuco/board.png?squaresX=${boardSpec.squaresX}&squaresY=${boardSpec.squaresY}&squareLengthM=${boardSpec.squareLengthM}&markerLengthM=${boardSpec.markerLengthM}&dictionary=${boardSpec.dictionary}`;
+  const boardPngUrl = apiUrl(`/api/charuco/board.png?squaresX=${boardSpec.squaresX}&squaresY=${boardSpec.squaresY}&squareLengthM=${boardSpec.squareLengthM}&markerLengthM=${boardSpec.markerLengthM}&dictionary=${boardSpec.dictionary}`);
 
   const captureIntrinsicsSample = async () => {
     if (!activeCam) return;
@@ -293,7 +294,7 @@ export function CalibrationWizard({
         floor.defaultCeilingHeightM,
       );
       if (activeCam.sourceType === 'simulated') {
-        await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
+        await fetch(apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -305,7 +306,7 @@ export function CalibrationWizard({
         });
       }
 
-      const res = await fetch('/api/calibration/intrinsics/detect', {
+      const res = await fetch(apiUrl('/api/calibration/intrinsics/detect'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -336,7 +337,7 @@ export function CalibrationWizard({
           imageHeight: data.imageHeight,
           coverageBbox: data.coverageBbox,
           previewJpegB64: data.previewJpegB64,
-          previewUrl: data.previewUrl ?? null,
+          previewUrl: data.previewUrl ? apiUrl(data.previewUrl) : null,
           imageFile: data.imageFile,
         },
       ]);
@@ -364,7 +365,7 @@ export function CalibrationWizard({
           reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
           reader.readAsDataURL(file);
         });
-        const res = await fetch('/api/calibration/intrinsics/detect', {
+        const res = await fetch(apiUrl('/api/calibration/intrinsics/detect'), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -389,7 +390,7 @@ export function CalibrationWizard({
               imageHeight: data.imageHeight,
               coverageBbox: data.coverageBbox,
               previewJpegB64: data.previewJpegB64,
-              previewUrl: data.previewUrl ?? null,
+              previewUrl: data.previewUrl ? apiUrl(data.previewUrl) : null,
               imageFile: data.imageFile,
             },
           ]);
@@ -416,7 +417,7 @@ export function CalibrationWizard({
     setError(null);
     setMessage(null);
     try {
-      const res = await fetch('/api/calibration/intrinsics/solve', {
+      const res = await fetch(apiUrl('/api/calibration/intrinsics/solve'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -463,7 +464,7 @@ export function CalibrationWizard({
     setError(null);
     setMessage(null);
     try {
-      const res = await fetch('/api/calibration/intrinsics/apply-lens-profile', {
+      const res = await fetch(apiUrl('/api/calibration/intrinsics/apply-lens-profile'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -488,7 +489,7 @@ export function CalibrationWizard({
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch('/api/lens-profiles', {
+      const res = await fetch(apiUrl('/api/lens-profiles'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -527,7 +528,7 @@ export function CalibrationWizard({
         boardSpec,
       );
       if (activeCam.sourceType === 'simulated' && !uploadedB64) {
-        await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
+        await fetch(apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -546,7 +547,7 @@ export function CalibrationWizard({
         });
       }
 
-      const res = await fetch('/api/calibration/extrinsics/solve-wall-board', {
+      const res = await fetch(apiUrl('/api/calibration/extrinsics/solve-wall-board'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -566,7 +567,7 @@ export function CalibrationWizard({
         `Extrinsics solved! Camera at (${data.profile.extrinsics.cameraPositionRoom.join(', ')})m, PnP error ${data.profile.extrinsics.reprojectionErrorPx} px.`,
       );
       if (activeCam.sourceType === 'simulated') {
-        await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`, {
+        await fetch(apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/sim-mode`), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -586,7 +587,7 @@ export function CalibrationWizard({
     if (!activeCam) return;
     setError(null);
     setSnapError(false);
-    setSnapUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/frame.jpg?overlay=none&t=${Date.now()}`);
+    setSnapUrl(apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/frame.jpg?overlay=none&t=${Date.now()}`));
   };
 
   const getNormalizedPointer = (e: ReactPointerEvent<SVGSVGElement>): [number, number] | null => {
@@ -649,7 +650,7 @@ export function CalibrationWizard({
         Number((nx * fullW).toFixed(2)),
         Number((ny * fullH).toFixed(2)),
       ]);
-      const res = await fetch('/api/calibration/extrinsics/solve-wall-points', {
+      const res = await fetch(apiUrl('/api/calibration/extrinsics/solve-wall-points'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -679,7 +680,7 @@ export function CalibrationWizard({
     if (!activeCal) return;
     if (!window.confirm('Mark this camera calibration as needing recalibration?')) return;
     try {
-      const res = await fetch(`/api/calibrations/${encodeURIComponent(activeCal.calibrationId)}/mark-stale`, {
+      const res = await fetch(apiUrl(`/api/calibrations/${encodeURIComponent(activeCal.calibrationId)}/mark-stale`), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ reason: 'Camera moved or resolution changed' }),
@@ -918,7 +919,7 @@ export function CalibrationWizard({
                       setSampleErrors({});
                       if (effectiveCalId) {
                         void fetch(
-                          `/api/calibrations/${encodeURIComponent(effectiveCalId)}/samples/${encodeURIComponent(s.id)}`,
+                          apiUrl(`/api/calibrations/${encodeURIComponent(effectiveCalId)}/samples/${encodeURIComponent(s.id)}`),
                           { method: 'DELETE' },
                         );
                       }

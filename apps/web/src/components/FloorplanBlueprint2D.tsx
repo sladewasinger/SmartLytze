@@ -43,6 +43,7 @@ import {
   type WallSegment,
   type WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
+import { apiUrl } from '../api';
 
 type BlueprintTool =
   | 'select'
@@ -660,7 +661,7 @@ export function FloorplanBlueprint2D({
         img.onerror = () => reject(new Error('Invalid image'));
         img.src = dataUrl;
       });
-      const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/backdrop`, {
+      const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/backdrop`), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -772,7 +773,7 @@ export function FloorplanBlueprint2D({
           const [tlX, tlY] = worldToSvg([floor.backdrop.originM[0], floor.backdrop.originM[1] + hM]);
           return (
             <image
-              href={`/api/floors/${encodeURIComponent(floor.floorId)}/backdrop/${encodeURIComponent(floor.backdrop.filename)}`}
+              href={apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/backdrop/${encodeURIComponent(floor.backdrop.filename)}`)}
               x={tlX}
               y={tlY}
               width={wM * pxPerM}
@@ -1259,7 +1260,7 @@ export function FloorplanBlueprint2D({
                 <button
                   className="btn danger"
                   onClick={async () => {
-                    const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/backdrop`, {
+                    const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/backdrop`), {
                       method: 'DELETE',
                     });
                     if (res.ok) {

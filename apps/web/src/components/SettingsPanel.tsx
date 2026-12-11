@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { FloorConfig, TelemetryFrame } from '@smartlytze/contracts';
+import { apiUrl } from '../api';
 
 export interface HaLightOption {
   entityId: string;
@@ -74,7 +75,7 @@ export function SettingsPanel({
 
   const loadReplays = async () => {
     try {
-      const res = await fetch('/api/replays');
+      const res = await fetch(apiUrl('/api/replays'));
       if (res.ok) {
         const data = await res.json();
         setReplays(data.replays ?? []);
@@ -88,7 +89,7 @@ export function SettingsPanel({
     let cancelled = false;
     const loadHa = async () => {
       try {
-        const res = await fetch('/api/ha/config');
+        const res = await fetch(apiUrl('/api/ha/config'));
         if (res.ok && !cancelled) {
           const data = await res.json();
           if (data.baseUrl) setHaBaseUrl(data.baseUrl);
@@ -100,7 +101,7 @@ export function SettingsPanel({
     };
     const loadPose = async () => {
       try {
-        const res = await fetch('/api/pose/status');
+        const res = await fetch(apiUrl('/api/pose/status'));
         if (res.ok && !cancelled) {
           const data = await res.json();
           if (data.modelVariant === 'lite' || data.modelVariant === 'full' || data.modelVariant === 'heavy') {
@@ -156,7 +157,7 @@ export function SettingsPanel({
     setBusyPoseModel(true);
     setPoseModelMsg(null);
     try {
-      const res = await fetch('/api/pose/model', {
+      const res = await fetch(apiUrl('/api/pose/model'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ variant }),
@@ -180,7 +181,7 @@ export function SettingsPanel({
     setBusyHa(true);
     setHaStatus(null);
     try {
-      const res = await fetch('/api/ha/config', {
+      const res = await fetch(apiUrl('/api/ha/config'), {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -215,7 +216,7 @@ export function SettingsPanel({
     setBusyHa(true);
     setHaStatus(null);
     try {
-      const res = await fetch('/api/ha/toggle', {
+      const res = await fetch(apiUrl('/api/ha/toggle'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -254,7 +255,7 @@ export function SettingsPanel({
     setRecording(false);
     if (recordedFrames.length > 0) {
       try {
-        await fetch('/api/replays', {
+        await fetch(apiUrl('/api/replays'), {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -272,7 +273,7 @@ export function SettingsPanel({
 
   const openReplay = async (sessionId: string) => {
     try {
-      const res = await fetch(`/api/replays/${encodeURIComponent(sessionId)}`);
+      const res = await fetch(apiUrl(`/api/replays/${encodeURIComponent(sessionId)}`));
       if (!res.ok) return;
       const data = await res.json();
       const frames = (data.frames ?? []) as TelemetryFrame[];

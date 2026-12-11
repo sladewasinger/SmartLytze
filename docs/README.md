@@ -5,6 +5,7 @@ Index of project guides. Start with [Overview](./overview.md) if you are new to 
 ## Guides
 
 - [overview.md](./overview.md) — What SmartLytze is, hardware setup, core workflows, and local/Docker quickstart.
+- [home-assistant-install.md](./home-assistant-install.md) — Step-by-step Home Assistant OS (2026+) local app & Raspberry Pi installation guide, SSH keys, Ingress, updates, and troubleshooting.
 - [architecture.md](./architecture.md) — Services, data flow, WebSocket telemetry loop, MJPEG streaming, persistence, and security model.
 - [calibration-and-pose.md](./calibration-and-pose.md) — Coordinate frames, ChArUco intrinsics/extrinsics calibration, MediaPipe pose tracking, forearm pointing math, clap detection, and light ray selection.
 

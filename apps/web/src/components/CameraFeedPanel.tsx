@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Camera, CheckCircle2, Eye, EyeOff, Mic, Radio, RefreshCw, Trash2 } from 'lucide-react';
 import type { CameraConfig, FloorConfig } from '@smartlytze/contracts';
+import { apiUrl, isIngressMode } from '../api';
 
 interface Props {
   floor: FloorConfig;
@@ -44,6 +45,7 @@ export function CameraFeedPanel({
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ text: string; isError: boolean } | null>(null);
   const [streamError, setStreamError] = useState(false);
+  const [useSnapshotFallback, setUseSnapshotFallback] = useState(() => isIngressMode());
   const [streamRetryTick, setStreamRetryTick] = useState(0);
   const mjpegImgRef = useRef<HTMLImageElement | null>(null);
   const [audioStatus, setAudioStatus] = useState<{
@@ -63,16 +65,20 @@ export function CameraFeedPanel({
     floor.cameras.find((c) => c.id === selectedCameraId) ?? floor.cameras[0];
 
   const mjpegUrl = activeCam
-    ? `/api/cameras/${encodeURIComponent(activeCam.id)}/stream.mjpeg?overlay=${overlay}&t=${streamRetryTick}`
+    ? apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/stream.mjpeg?overlay=${overlay}&t=${streamRetryTick}`)
+    : '';
+  const frameJpegBaseUrl = activeCam
+    ? apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/frame.jpg?overlay=${overlay}&maxWidth=720&quality=65`)
     : '';
 
   // Clear stale stream error whenever camera, overlay, retry tick, or visibility changes
   useEffect(() => {
     setStreamError(false);
+    setUseSnapshotFallback(isIngressMode());
   }, [mjpegUrl, streamActive]);
 
-  // Manage MJPEG img src imperatively so React StrictMode double-effects and mobile pane
-  // switches cleanly tear down and restore the stream without falsely tripping onError.
+  // Direct LAN/dev uses MJPEG streaming and automatically falls back to snapshot polling
+  // under Home Assistant Ingress (where Core's ingress proxy strips multipart boundaries).
   useEffect(() => {
     const imgEl = mjpegImgRef.current;
     if (!streamActive || !mjpegUrl || streamError) {
@@ -84,18 +90,75 @@ export function CameraFeedPanel({
     }
     if (!imgEl) return;
 
-    let active = true;
-    imgEl.onerror = () => {
-      if (active) setStreamError(true);
+    if (!useSnapshotFallback) {
+      let active = true;
+      imgEl.onerror = () => {
+        if (active) setUseSnapshotFallback(true);
+      };
+      imgEl.src = `${mjpegUrl}&_=${Date.now()}`;
+
+      return () => {
+        active = false;
+        imgEl.onerror = null;
+        imgEl.removeAttribute('src');
+      };
+    }
+
+    let cancelled = false;
+    let activeController: AbortController | null = null;
+    let prevObjectUrl: string | null = null;
+    let consecutiveFailures = 0;
+
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        window.setTimeout(resolve, ms);
+      });
+
+    const pumpSnapshots = async () => {
+      while (!cancelled) {
+        const controller = new AbortController();
+        activeController = controller;
+        try {
+          const res = await fetch(`${frameJpegBaseUrl}&_=${Date.now()}`, {
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          if (cancelled) break;
+          const nextUrl = URL.createObjectURL(blob);
+          const toRevoke = prevObjectUrl;
+          prevObjectUrl = nextUrl;
+          imgEl.onerror = null;
+          imgEl.src = nextUrl;
+          if (toRevoke) URL.revokeObjectURL(toRevoke);
+          consecutiveFailures = 0;
+          await sleep(120);
+        } catch (err) {
+          if (cancelled || controller.signal.aborted) break;
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 3) {
+            setStreamError(true);
+            break;
+          }
+          await sleep(250);
+        }
+      }
     };
-    imgEl.src = `${mjpegUrl}&_=${Date.now()}`;
+
+    void pumpSnapshots();
 
     return () => {
-      active = false;
+      cancelled = true;
+      activeController?.abort();
       imgEl.onerror = null;
       imgEl.removeAttribute('src');
+      if (prevObjectUrl) {
+        URL.revokeObjectURL(prevObjectUrl);
+        prevObjectUrl = null;
+      }
     };
-  }, [mjpegUrl, streamActive, streamError]);
+  }, [mjpegUrl, frameJpegBaseUrl, streamActive, streamError, useSnapshotFallback]);
 
   useEffect(() => {
     if (!activeCam) {
@@ -107,7 +170,7 @@ export function CameraFeedPanel({
     let timerId: number | null = null;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/status`);
+        const res = await fetch(apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/audio/status`));
         if (res.ok && !cancelled) {
           setAudioStatus(await res.json());
         }
@@ -129,7 +192,7 @@ export function CameraFeedPanel({
   const handleTestClap = async () => {
     if (!activeCam) return;
     try {
-      const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/test-clap`, {
+      const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/test-clap`), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ cameraId: activeCam.id, clapCount: floor.clapCount }),
@@ -162,7 +225,7 @@ export function CameraFeedPanel({
             sourceType,
             streamUrl: sourceType === 'simulated' ? undefined : streamUrl,
           };
-      const res = await fetch('/api/cameras/probe', {
+      const res = await fetch(apiUrl('/api/cameras/probe'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
@@ -194,7 +257,7 @@ export function CameraFeedPanel({
     setSaving(true);
     setStatusMsg(null);
     try {
-      const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/cameras`, {
+      const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/cameras`), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -231,7 +294,7 @@ export function CameraFeedPanel({
     }
     try {
       const res = await fetch(
-        `/api/floors/${encodeURIComponent(floor.floorId)}/cameras/${encodeURIComponent(cam.id)}`,
+        apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/cameras/${encodeURIComponent(cam.id)}`),
         { method: 'DELETE' },
       );
       if (res.ok) {
@@ -328,6 +391,7 @@ export function CameraFeedPanel({
                 className="btn"
                 onClick={() => {
                   setStreamError(false);
+                  setUseSnapshotFallback(isIngressMode());
                   setStreamRetryTick((t) => t + 1);
                 }}
               >

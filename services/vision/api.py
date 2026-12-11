@@ -464,6 +464,8 @@ def get_frame_jpeg(
     squareLengthM: float = Query(default=0.12, gt=0.0, le=1.0),
     markerLengthM: float = Query(default=0.09, gt=0.0, le=0.9),
     dictionary: str = "DICT_4X4_50",
+    maxWidth: int | None = Query(default=None, ge=160, le=3840),
+    quality: int = Query(default=80, ge=20, le=95),
 ) -> Response:
     with registry_lock:
         cam = streams.get(camera_id)
@@ -471,7 +473,7 @@ def get_frame_jpeg(
         raise HTTPException(status_code=404, detail="Camera not registered")
     spec = BoardSpec(squaresX, squaresY, squareLengthM, markerLengthM, dictionary)
     frame, _, seq = cam.get_frame()
-    jpg = _render_overlay_frame(cam, frame, seq, overlay, spec, max_width=None, quality=80)
+    jpg = _render_overlay_frame(cam, frame, seq, overlay, spec, max_width=maxWidth, quality=quality)
     if not jpg:
         raise HTTPException(status_code=500, detail="JPEG encode failed")
     return Response(content=jpg, media_type="image/jpeg")
@@ -517,7 +519,10 @@ async def stream_mjpeg(
             if jpg_bytes:
                 yield (
                     b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n\r\n" + jpg_bytes + b"\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    b"Content-Length: " + str(len(jpg_bytes)).encode("ascii") + b"\r\n\r\n"
+                    + jpg_bytes
+                    + b"\r\n"
                 )
             await asyncio.sleep(0.12)
 

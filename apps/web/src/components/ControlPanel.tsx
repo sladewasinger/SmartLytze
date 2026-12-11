@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Hand, Mic, Pause, Play, RotateCcw, ShieldAlert } from 'lucide-react';
 import type { FloorConfig, LightActionMode, TelemetryFrame } from '@smartlytze/contracts';
+import { apiUrl } from '../api';
 import { NumberInput } from './NumberInput';
 
 interface HaEvent {
@@ -77,7 +78,7 @@ export function ControlPanel({
     let timerId: number | null = null;
     const loadEvents = async () => {
       try {
-        const res = await fetch('/api/ha/events');
+        const res = await fetch(apiUrl('/api/ha/events'));
         if (res.ok && !cancelled) {
           const data = await res.json();
           const all = (data.events as HaEvent[]) ?? [];
@@ -104,7 +105,7 @@ export function ControlPanel({
     let timerId: number | null = null;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/status`);
+        const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/status`));
         if (res.ok && !cancelled) {
           setFloorAudio(await res.json());
         }
@@ -126,7 +127,7 @@ export function ControlPanel({
   const handleSimulateClap = async () => {
     if (!activeCam) return;
     try {
-      const res = await fetch(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/test-clap`, {
+      const res = await fetch(apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/audio/test-clap`), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ cameraId: activeCam.id, clapCount: floor.clapCount }),
