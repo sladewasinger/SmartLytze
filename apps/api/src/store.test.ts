@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSampleMainFloor } from '@smartlytze/contracts';
 import { FloorRuntimeManager } from './floorRuntime.js';
-import { AppStore } from './store.js';
+import { AppStore, parseLensProfileImport } from './store.js';
 
 test('AppStore saves room atomically, increments version, and keeps secrets server-side', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartlytze-test-'));
@@ -362,4 +362,54 @@ test('FloorRuntimeManager arbitrates loudest clap camera and supports rolling mu
   runtime.stop();
 
   assert.deepEqual(toggled, ['light.kitchen_island', 'light.living_room_main']);
+});
+
+test('AppStore seeds valid lens preset JSONs idempotently and parses minimal OpenCV imports', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartlytze-preset-test-'));
+  const presetsDir = path.join(tmpDir, 'presets');
+  fs.mkdirSync(presetsDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(presetsDir, 'wyze-cam-v3-1080p.json'),
+    JSON.stringify({
+      lensProfileId: 'wyze-cam-v3-1080p',
+      name: 'Wyze Cam v3 (1080p)',
+      imageWidth: 1920,
+      imageHeight: 1080,
+      cameraMatrix: [
+        [1050, 0, 960],
+        [0, 1050, 540],
+        [0, 0, 1],
+      ],
+      distCoeffs: [-0.31, 0.1, 0, 0, -0.01],
+    }),
+    'utf8',
+  );
+  fs.writeFileSync(path.join(presetsDir, 'broken.json'), '{not json', 'utf8');
+
+  const store = new AppStore(tmpDir);
+  assert.equal(store.seedLensProfilePresets(presetsDir), 1);
+  const loaded = store.getLensProfile('wyze-cam-v3-1080p');
+  assert.ok(loaded);
+  assert.equal(loaded.name, 'Wyze Cam v3 (1080p)');
+
+  // Customizing existing profile is preserved across restarts
+  store.saveLensProfile({ ...loaded, name: 'My Custom Wyze v3' });
+  assert.equal(store.seedLensProfilePresets(presetsDir), 0);
+  assert.equal(store.getLensProfile('wyze-cam-v3-1080p')?.name, 'My Custom Wyze v3');
+
+  // Minimal import without lensProfileId generates a safe ID
+  const imported = parseLensProfileImport({
+    name: 'Wyze Cam v4',
+    imageWidth: 2560,
+    imageHeight: 1440,
+    cameraMatrix: [
+      [1400, 0, 1280],
+      [0, 1400, 720],
+      [0, 0, 1],
+    ],
+    distCoeffs: [-0.25, 0.08, 0, 0],
+  });
+  assert.match(imported.lensProfileId, /^lens-/);
+  assert.equal(imported.imageWidth, 2560);
 });

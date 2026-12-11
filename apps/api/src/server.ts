@@ -31,7 +31,7 @@ import {
   type TelemetryFrame,
 } from '@smartlytze/contracts';
 import { FloorRuntimeManager } from './floorRuntime.js';
-import { AppStore, type HaActionEvent } from './store.js';
+import { AppStore, parseLensProfileImport, type HaActionEvent } from './store.js';
 
 const CURRENT_DIR =
   typeof import.meta.dirname === 'string'
@@ -43,6 +43,7 @@ const HOST = process.env.HOST ?? '127.0.0.1';
 const VISION_URL = process.env.VISION_SERVICE_URL ?? 'http://127.0.0.1:8001';
 const DATA_DIR = process.env.DATA_DIR ?? path.join(REPO_ROOT, 'data');
 const EXAMPLE_ROOM_PATH = path.join(REPO_ROOT, 'configs', 'example-room.json');
+const LENS_PRESETS_DIR = path.join(REPO_ROOT, 'configs', 'lens-profiles');
 const SUPERVISOR_TOKEN = process.env.SUPERVISOR_TOKEN ?? '';
 const HA_BASE_URL = process.env.HA_BASE_URL ?? (SUPERVISOR_TOKEN ? 'http://supervisor/core' : '');
 const HA_TOKEN = process.env.HA_TOKEN ?? SUPERVISOR_TOKEN;
@@ -79,6 +80,7 @@ function isAllowedOrigin(origin: string | undefined): boolean {
 
 const store = new AppStore(DATA_DIR);
 store.migrateLegacyCalibrationsToLensProfiles();
+store.seedLensProfilePresets(LENS_PRESETS_DIR);
 store.seedDefaultFloorIfEmpty();
 store.seedDefaultRoomIfEmpty(EXAMPLE_ROOM_PATH);
 
@@ -559,6 +561,23 @@ app.delete('/api/floors/:floorId/backdrop', async (req, reply) => {
 
 app.get('/api/lens-profiles', async () => {
   return { profiles: store.listLensProfiles() };
+});
+
+app.get('/api/lens-profiles/:lensProfileId', async (req, reply) => {
+  const { lensProfileId } = req.params as { lensProfileId: string };
+  const profile = store.getLensProfile(lensProfileId);
+  if (!profile) return reply.code(404).send({ error: 'Lens profile not found' });
+  return { profile };
+});
+
+app.post('/api/lens-profiles/import', async (req, reply) => {
+  try {
+    const lp = parseLensProfileImport(req.body);
+    store.saveLensProfile(lp);
+    return { profile: lp };
+  } catch (err) {
+    return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 app.post('/api/lens-profiles', async (req, reply) => {

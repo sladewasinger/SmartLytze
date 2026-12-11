@@ -4,9 +4,11 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   CalibrationProfileSchema,
+  CharucoBoardSpecSchema,
   FloorConfigSchema,
   LensProfileSchema,
   RoomConfigSchema,
+  SafeIdSchema,
   createSampleMainFloor,
   type CalibrationProfile,
   type FloorConfig,
@@ -70,6 +72,74 @@ interface StructuredSecrets {
     baseUrl?: string;
     token?: string;
   };
+}
+
+export function parseLensProfileImport(
+  raw: unknown,
+  opts?: { fallbackId?: string; fallbackName?: string },
+): LensProfile {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Lens profile JSON must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const matrix = obj.cameraMatrix;
+  if (
+    !Array.isArray(matrix) ||
+    matrix.length !== 3 ||
+    !matrix.every(
+      (row) =>
+        Array.isArray(row) &&
+        row.length === 3 &&
+        row.every((v) => typeof v === 'number' && Number.isFinite(v)),
+    )
+  ) {
+    throw new Error('cameraMatrix must be a finite 3x3 matrix');
+  }
+  if (matrix[0][0] <= 0 || matrix[1][1] <= 0) {
+    throw new Error('cameraMatrix focal lengths (fx, fy) must be positive');
+  }
+  const dist = obj.distCoeffs;
+  if (!Array.isArray(dist) || !dist.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    throw new Error('distCoeffs must be an array of finite numbers');
+  }
+
+  const now = new Date().toISOString();
+  const parsedId = SafeIdSchema.safeParse(obj.lensProfileId);
+  const lensProfileId = parsedId.success
+    ? parsedId.data
+    : (opts?.fallbackId ?? `lens-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`);
+
+  const parsedBoard = CharucoBoardSpecSchema.safeParse(obj.boardSpec);
+  const name =
+    typeof obj.name === 'string' && obj.name.trim().length > 0
+      ? obj.name.trim().slice(0, 80)
+      : (opts?.fallbackName ?? 'Imported Lens Profile');
+
+  const rmsRaw = typeof obj.intrinsicsRmsErrorPx === 'number' && Number.isFinite(obj.intrinsicsRmsErrorPx)
+    ? Math.max(0, obj.intrinsicsRmsErrorPx)
+    : 0;
+  const sampleCountRaw =
+    typeof obj.intrinsicsSampleCount === 'number' && Number.isInteger(obj.intrinsicsSampleCount)
+      ? Math.max(0, obj.intrinsicsSampleCount)
+      : 0;
+
+  return LensProfileSchema.parse({
+    lensProfileId,
+    name,
+    imageWidth: obj.imageWidth,
+    imageHeight: obj.imageHeight,
+    cameraMatrix: matrix,
+    distCoeffs: dist,
+    distortionModel:
+      typeof obj.distortionModel === 'string' && obj.distortionModel.trim()
+        ? obj.distortionModel.trim()
+        : 'plumb_bob',
+    intrinsicsRmsErrorPx: rmsRaw,
+    intrinsicsSampleCount: sampleCountRaw,
+    boardSpec: parsedBoard.success ? parsedBoard.data : CharucoBoardSpecSchema.parse({}),
+    createdAt: typeof obj.createdAt === 'string' && obj.createdAt ? obj.createdAt : now,
+    updatedAt: now,
+  });
 }
 
 export class AppStore {
@@ -520,6 +590,31 @@ export class AppStore {
       .prepare('DELETE FROM lens_profiles WHERE lens_profile_id = ?')
       .run(lensProfileId);
     return Number(res.changes) > 0;
+  }
+
+  seedLensProfilePresets(presetsDir: string): number {
+    if (!fs.existsSync(presetsDir)) return 0;
+    const files = fs
+      .readdirSync(presetsDir)
+      .filter((f) => f.toLowerCase().endsWith('.json'))
+      .sort();
+    let added = 0;
+    for (const file of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(presetsDir, file), 'utf8'));
+        const baseSlug = file.replace(/\.json$/i, '').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 56);
+        const fallbackId = `preset-${baseSlug || 'lens'}`;
+        const fallbackName = baseSlug ? baseSlug.replace(/[-_]+/g, ' ') : 'Preset Lens';
+        const profile = parseLensProfileImport(raw, { fallbackId, fallbackName });
+        if (!this.getLensProfile(profile.lensProfileId)) {
+          this.saveLensProfile(profile);
+          added += 1;
+        }
+      } catch (err) {
+        console.warn(`Skipping invalid lens preset "${file}":`, err);
+      }
+    }
+    return added;
   }
 
   saveBackdropFile(floorId: string, ext: string, buffer: Buffer): string {

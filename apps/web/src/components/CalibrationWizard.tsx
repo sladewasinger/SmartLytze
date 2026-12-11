@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { Camera, Download, RefreshCw, Sparkles, Upload } from 'lucide-react';
+import { Camera, Download, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
 import type {
   CalibrationProfile,
   CharucoBoardSpec,
@@ -509,6 +509,105 @@ export function CalibrationWizard({
     }
   };
 
+  const downloadLensProfileJson = (payload: Record<string, unknown>, baseName: string) => {
+    const slug = baseName
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'lens-profile';
+    const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}.lens-profile.json`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleExportSelectedLensProfile = () => {
+    const profile = lensProfiles.find((p) => p.lensProfileId === selectedLensProfileId);
+    if (!profile) return;
+    downloadLensProfileJson(profile as unknown as Record<string, unknown>, profile.name);
+    setMessage(`Exported "${profile.name}". Drop it into configs/lens-profiles/ to pre-load on fresh installs.`);
+  };
+
+  const handleExportActiveCalLens = () => {
+    if (!activeCal) return;
+    const now = new Date().toISOString();
+    const name = newLensName.trim() || `${activeCam?.name ?? 'Camera'} Lens`;
+    downloadLensProfileJson(
+      {
+        name,
+        imageWidth: activeCal.imageWidth,
+        imageHeight: activeCal.imageHeight,
+        cameraMatrix: activeCal.cameraMatrix,
+        distCoeffs: activeCal.distCoeffs,
+        distortionModel: activeCal.distortionModel,
+        intrinsicsRmsErrorPx: activeCal.intrinsicsRmsErrorPx,
+        intrinsicsSampleCount: activeCal.intrinsicsSampleCount,
+        boardSpec: activeCal.boardSpec,
+        createdAt: activeCal.createdAt ?? now,
+        updatedAt: now,
+      },
+      name,
+    );
+    setMessage(`Exported active lens calibration "${name}".`);
+  };
+
+  const handleImportLensProfile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const text = await file.text();
+      const raw = JSON.parse(text) as Record<string, unknown>;
+      if (!raw.name || typeof raw.name !== 'string') {
+        raw.name = file.name.replace(/(\.lens-profile)?\.json$/i, '') || 'Imported Lens Profile';
+      }
+      const res = await fetch(apiUrl('/api/lens-profiles/import'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(raw),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail ?? data.error ?? 'Failed to import lens profile');
+      await loadLensProfiles();
+      setSelectedLensProfileId(data.profile.lensProfileId);
+      setMessage(`Imported lens profile "${data.profile.name}". Click "Apply to Camera" to use it.`);
+    } catch (err) {
+      setError(`Lens profile import failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteLensProfile = async () => {
+    const profile = lensProfiles.find((p) => p.lensProfileId === selectedLensProfileId);
+    if (!profile) return;
+    if (!window.confirm(`Delete saved lens profile "${profile.name}"?`)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(apiUrl(`/api/lens-profiles/${encodeURIComponent(profile.lensProfileId)}`), {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      const nextList = lensProfiles.filter((p) => p.lensProfileId !== profile.lensProfileId);
+      setLensProfiles(nextList);
+      setSelectedLensProfileId(nextList[0]?.lensProfileId ?? '');
+      setMessage(`Deleted lens profile "${profile.name}".`);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSolveExtrinsics = async (uploadedB64?: string) => {
     if (!activeCam || !activeCal || !selectedWall) return;
     setBusy(true);
@@ -824,14 +923,28 @@ export function CalibrationWizard({
           capture 15+ ChArUco snapshots (minimum 3) and click Solve Lens.
         </div>
 
-        {lensProfiles.length > 0 && (
-          <div className="card" style={{ background: 'var(--panel-alt)', padding: 10 }}>
-            <div style={{ fontWeight: 600, fontSize: 12 }}>Reuse Saved Lens Profile (Skip ChArUco)</div>
-            <div className="row" style={{ flexWrap: 'nowrap' }}>
+        <div className="card" style={{ background: 'var(--panel-alt)', padding: 10 }}>
+          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <div style={{ fontWeight: 600, fontSize: 12 }}>
+              Saved &amp; Imported Lens Profiles (Skip ChArUco)
+            </div>
+            <label className={`btn ${busy ? 'disabled' : ''}`} style={{ cursor: busy ? 'not-allowed' : 'pointer', padding: '4px 9px', fontSize: 12 }}>
+              <Upload size={13} /> Import JSON
+              <input
+                type="file"
+                accept=".json,application/json"
+                hidden
+                disabled={busy}
+                onChange={(e) => void handleImportLensProfile(e)}
+              />
+            </label>
+          </div>
+          {lensProfiles.length > 0 ? (
+            <div className="row" style={{ flexWrap: 'wrap' }}>
               <select
                 value={selectedLensProfileId}
                 onChange={(e) => setSelectedLensProfileId(e.target.value)}
-                style={{ flex: 1, minWidth: 0 }}
+                style={{ flex: 1, minWidth: 160 }}
               >
                 {lensProfiles.map((lp) => (
                   <option key={lp.lensProfileId} value={lp.lensProfileId}>
@@ -847,9 +960,31 @@ export function CalibrationWizard({
               >
                 Apply to Camera
               </button>
+              <button
+                className="btn"
+                style={{ flexShrink: 0 }}
+                title="Download lens profile JSON"
+                disabled={busy || !selectedLensProfileId}
+                onClick={handleExportSelectedLensProfile}
+              >
+                <Download size={13} /> Export JSON
+              </button>
+              <button
+                className="btn danger"
+                style={{ flexShrink: 0 }}
+                title="Delete selected lens profile"
+                disabled={busy || !selectedLensProfileId}
+                onClick={() => void handleDeleteLensProfile()}
+              >
+                <Trash2 size={13} />
+              </button>
             </div>
-          </div>
-        )}
+          ) : (
+            <div className="muted" style={{ fontSize: 12 }}>
+              No saved lens profiles yet. Import a `.lens-profile.json` file or calibrate one camera below and save it.
+            </div>
+          )}
+        </div>
 
         <div className="row">
           <button className="btn primary" disabled={busy} onClick={() => void captureIntrinsicsSample()}>
@@ -935,12 +1070,12 @@ export function CalibrationWizard({
 
         {activeCal && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div className="row" style={{ flexWrap: 'nowrap' }}>
+            <div className="row" style={{ flexWrap: 'wrap' }}>
               <input
                 value={newLensName}
                 onChange={(e) => setNewLensName(e.target.value)}
                 placeholder="Lens profile name (e.g. Wyze Cam v3)"
-                style={{ flex: 1, minWidth: 0 }}
+                style={{ flex: 1, minWidth: 160 }}
               />
               <button
                 className="btn"
@@ -949,6 +1084,14 @@ export function CalibrationWizard({
                 onClick={() => void handleSaveAsLensProfile()}
               >
                 Save Lens Profile
+              </button>
+              <button
+                className="btn"
+                style={{ flexShrink: 0 }}
+                disabled={busy}
+                onClick={handleExportActiveCalLens}
+              >
+                <Download size={13} /> Export JSON
               </button>
             </div>
             <details>
