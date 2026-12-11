@@ -1,33 +1,44 @@
 # SmartLytze — Camera-Based Gesture Lighting
 
-Local 3D room modeling, camera feed integration, ChArUco intrinsics/extrinsics calibration, and live skeletal pointing + Home Assistant dry-run/live control.
+Local 3D room modeling, ChArUco camera calibration, clap-activated MediaPipe pose tracking, and forearm pointing control for Home Assistant lights.
 
-## Workspace Structure
+Start with the full guides in [`docs/`](./docs/README.md):
+- [What SmartLytze is & how to set it up](./docs/overview.md)
+- [System architecture & data flow](./docs/architecture.md)
+- [Calibration, pose tracking & pointing math](./docs/calibration-and-pose.md)
 
-- `packages/contracts/` — Shared TypeScript/Zod schemas, room Z-up ↔ Three.js Y-up transforms, ChArUco wall geometry, and pointing ray selection math.
-- `apps/api/` — Node.js + Fastify + WebSocket + `node:sqlite` orchestration API (with server-side stream secrets and atomic last-known-good config snapshots).
-- `apps/web/` — Vite + React + TypeScript + Three.js 3D Room, Camera, Calibration & Replay Studio.
-- `services/vision/` — Python FastAPI + OpenCV + MediaPipe worker (RTSP/webcam/simulated capture, `ffprobe` probing, ChArUco calibration & `solvePnP`).
-- `configs/example-room.json` — Sample room configuration.
+## Repository Map
 
-## Running Locally (Windows / Linux)
+| Folder / File | Purpose |
+| --- | --- |
+| [`docs/`](./docs/README.md) | Project overview, architecture, and CV/calibration documentation. |
+| [`packages/contracts/`](./packages/contracts/README.md) | Shared TypeScript/Zod schemas, Z-up ↔ Three.js transforms, wall geometry, and ray-light selection math. |
+| [`apps/api/`](./apps/api/README.md) | Node 22+ Fastify API, WebSocket telemetry loop, SQLite persistence, secret vault, and Home Assistant bridge. |
+| [`apps/web/`](./apps/web/README.md) | Vite + React + Three.js 3D Room, Camera, Calibration & Control UI. |
+| [`services/vision/`](./services/vision/README.md) | Python 3.12 FastAPI + OpenCV + MediaPipe + FFmpeg vision & clap-audio worker. |
+| [`tests/`](./tests/README.md) | Python CV/audio unit tests and live API + vision E2E smoke test. |
+| [`configs/example-room.json`](./configs/example-room.json) | Sample room, camera, and light configuration. |
+| [`docker-compose.yml`](./docker-compose.yml) / [`.env.example`](./.env.example) | Containerized 3-service deployment and environment template. |
 
-1. **Vision worker (Python 3.12):**
-   ```powershell
-   services/vision/.venv/Scripts/uvicorn.exe --app-dir services/vision api:app --host 127.0.0.1 --port 8001
-   ```
-2. **API server (Node 22+):**
-   ```powershell
-   npm run dev:api
-   ```
-3. **Web UI (Vite):**
-   ```powershell
-   npm run dev:web
-   ```
-   Open `http://localhost:5173`.
+## Quickstart
 
-## Running via Docker Compose
+### Local Development (3 terminals)
+```powershell
+npm run dev:vision   # Python FastAPI vision & audio worker (:8001)
+npm run dev:api      # Node.js Fastify + SQLite + WS API (:3001)
+npm run dev:web      # Vite React + Three.js frontend (:5173)
+```
+Open `http://localhost:5173`.
 
+### Tests & Build
+```powershell
+npm run build                                            # Build contracts, api, web
+npm run test:ts                                          # TypeScript unit tests
+services\vision\.venv\Scripts\python.exe -m pytest tests # Python vision/audio tests
+npm run test:e2e                                         # Live API + vision smoke test
+```
+
+### Docker Compose
 ```bash
 cp .env.example .env
 docker compose up --build
