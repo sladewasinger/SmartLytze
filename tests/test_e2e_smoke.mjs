@@ -47,7 +47,7 @@ const visionProc = spawn(
   ['-u', '-m', 'uvicorn', '--app-dir', path.join(ROOT, 'services', 'vision'), 'api:app', '--host', '127.0.0.1', '--port', String(visionPort)],
   {
     cwd: ROOT,
-    env: { ...process.env, DATA_DIR: tmpData },
+    env: { ...process.env, DATA_DIR: tmpData, POSE_AUTO_DOWNLOAD: 'false' },
     stdio: ['ignore', 'pipe', 'pipe'],
   },
 );

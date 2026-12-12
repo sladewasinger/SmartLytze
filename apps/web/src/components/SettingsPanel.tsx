@@ -70,8 +70,27 @@ export function SettingsPanel({
 
   const [poseVariant, setPoseVariant] = useState<'lite' | 'full' | 'heavy'>('full');
   const [poseDownloaded, setPoseDownloaded] = useState<string[]>([]);
+  const [poseLoaded, setPoseLoaded] = useState<boolean | null>(null);
+  const [poseDownloading, setPoseDownloading] = useState(false);
+  const [poseError, setPoseError] = useState<string | null>(null);
   const [busyPoseModel, setBusyPoseModel] = useState(false);
   const [poseModelMsg, setPoseModelMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const applyPoseStatus = (data: Record<string, unknown>) => {
+    if (data.modelVariant === 'lite' || data.modelVariant === 'full' || data.modelVariant === 'heavy') {
+      setPoseVariant(data.modelVariant);
+    }
+    if (Array.isArray(data.downloadedVariants)) {
+      setPoseDownloaded(data.downloadedVariants.filter((v): v is string => typeof v === 'string'));
+    }
+    if (typeof data.loaded === 'boolean') {
+      setPoseLoaded(data.loaded);
+    }
+    if (typeof data.downloading === 'boolean') {
+      setPoseDownloading(data.downloading);
+    }
+    setPoseError(typeof data.error === 'string' && data.error ? data.error : null);
+  };
 
   const loadReplays = async () => {
     try {
@@ -103,13 +122,7 @@ export function SettingsPanel({
       try {
         const res = await fetch(apiUrl('/api/pose/status'));
         if (res.ok && !cancelled) {
-          const data = await res.json();
-          if (data.modelVariant === 'lite' || data.modelVariant === 'full' || data.modelVariant === 'heavy') {
-            setPoseVariant(data.modelVariant);
-          }
-          if (Array.isArray(data.downloadedVariants)) {
-            setPoseDownloaded(data.downloadedVariants);
-          }
+          applyPoseStatus((await res.json()) as Record<string, unknown>);
         }
       } catch {
         // ignore
@@ -153,6 +166,25 @@ export function SettingsPanel({
     return () => window.clearInterval(id);
   }, [playingReplay, activeReplay]);
 
+  useEffect(() => {
+    if (!poseDownloading) return;
+    let cancelled = false;
+    const id = window.setInterval(async () => {
+      try {
+        const res = await fetch(apiUrl('/api/pose/status'));
+        if (res.ok && !cancelled) {
+          applyPoseStatus((await res.json()) as Record<string, unknown>);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [poseDownloading]);
+
   const handleSelectPoseModel = async (variant: 'lite' | 'full' | 'heavy') => {
     setBusyPoseModel(true);
     setPoseModelMsg(null);
@@ -162,13 +194,16 @@ export function SettingsPanel({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ variant }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as Record<string, unknown>;
       if (!res.ok) {
-        setPoseModelMsg({ ok: false, text: data.detail ?? JSON.stringify(data.error ?? data) });
+        const errText =
+          typeof data.detail === 'string' ? data.detail : JSON.stringify(data.error ?? data);
+        setPoseError(errText);
+        setPoseLoaded(false);
+        setPoseModelMsg({ ok: false, text: errText });
         return;
       }
-      setPoseVariant(variant);
-      if (Array.isArray(data.downloadedVariants)) setPoseDownloaded(data.downloadedVariants);
+      applyPoseStatus(data);
       setPoseModelMsg({ ok: true, text: `Switched pose tracker to "${variant}" model.` });
     } catch (err) {
       setPoseModelMsg({ ok: false, text: `Model switch failed: ${String(err)}` });
@@ -413,7 +448,14 @@ export function SettingsPanel({
       <div className="card">
         <div className="card-title">
           <span>Pose Tracking Model</span>
-          <span className="pill ok">{poseVariant.toUpperCase()}</span>
+          {(() => {
+            const label = poseVariant.toUpperCase();
+            if (poseError) return <span className="pill err">{label} • ERROR</span>;
+            if (poseDownloading) return <span className="pill warn">{label} • DOWNLOADING</span>;
+            if (poseLoaded === true) return <span className="pill ok">{label} • READY</span>;
+            if (poseLoaded === false) return <span className="pill warn">{label} • NOT LOADED</span>;
+            return <span className="pill">{label}</span>;
+          })()}
         </div>
         <div className="muted">
           Higher-tier models handle arms crossing in front of your torso and B&amp;W night vision
@@ -442,6 +484,7 @@ export function SettingsPanel({
         {busyPoseModel && (
           <div className="muted">Downloading / loading MediaPipe model... (takes a few seconds first time)</div>
         )}
+        {poseError && !poseModelMsg && <div className="pill err">{poseError}</div>}
         {poseModelMsg && (
           <div className={`pill ${poseModelMsg.ok ? 'ok' : 'err'}`}>{poseModelMsg.text}</div>
         )}

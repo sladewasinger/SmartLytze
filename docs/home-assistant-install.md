@@ -21,6 +21,31 @@ This guide walks you through installing **SmartLytze** as a local Home Assistant
 
 ---
 
+## Option 1 (Recommended) — GitHub Custom Repository (Prebuilt Images, 1-Click Updates)
+
+Instead of copying source files and compiling on your Raspberry Pi, you can install SmartLytze directly from GitHub using prebuilt multi-arch (`aarch64` + `amd64`) GHCR images built by [`.github/workflows/build-ha-app.yml`](../.github/workflows/build-ha-app.yml).
+
+1. **First-time GHCR package visibility (repo owner):**
+   - After pushing `main` and letting **Build & Publish Home Assistant App** succeed in GitHub Actions, open your GitHub profile → **Packages** and make sure **`smartlytze-aarch64`** and **`smartlytze-amd64`** have **Public** visibility so Home Assistant Supervisor can pull them without authentication.
+2. **Add the repository in Home Assistant:**
+   - Go to **Settings → Apps → Install app** → click **⋮** (top right) → **Repositories**.
+   - Paste `https://github.com/sladewasinger/SmartLytze` and click **Add**.
+3. **Install & configure:**
+   - Scroll to **SmartLytze Home Assistant Apps**, click **SmartLytze**, and click **Install** (pulls the prebuilt image in seconds).
+   - Configure `pose_model` (`lite` for Pi 4, `full` for Pi 5 / amd64), leave `ha_url` & `ha_token` blank, and click **Start**.
+4. **Updating later:**
+   - Bump `version` in [`ha-addon/config.yaml`](../ha-addon/config.yaml) and push to `main`. Once GitHub Actions finishes building, Home Assistant shows a standard **Update** button in the UI.
+5. **Migrating from `local_smartlytze` (if previously installed locally):**
+   - Before removing `local_smartlytze`, open **Settings → Floor Backup & Restore → Export Floor JSON** in SmartLytze to save your floorplan, then import it after starting the GHCR-based app.
+
+---
+
+## Option 2 (Local Development) — Local App via `npm run deploy:ha` or SSH
+
+If you want to test uncommitted local edits on your Pi immediately without pushing to GitHub, follow Steps 1–5 below (or run `npm run deploy:ha` once SSH keys are set up).
+
+---
+
 ## Step 1 — Set Up Passwordless SSH Keys (Recommended)
 
 You will run several `ssh`, `scp`, or `tar` commands to copy SmartLytze to your Pi and rebuild updates later. Setting up an SSH key once means you never have to type your SSH password repeatedly.
@@ -172,19 +197,33 @@ Click **Start**, wait ~10–15 seconds for the Node API and Python Vision worker
 
 ---
 
-## Step 5 — Updating & Rebuilding Later
+## Step 5 — Updating & Rebuilding Local Dev Installs
 
-When you pull newer code or edit files in `apps/`, `packages/`, or `services/vision/`, push the changes and rebuild:
+### Fastest: One-Command `npm run deploy:ha`
+
+From the repository root on your computer:
+```powershell
+npm run deploy:ha
+# Custom host, port, or tail logs afterward:
+npm run deploy:ha -- --host root@192.168.1.50 --logs
+```
+`scripts/deploy-ha.mjs` automatically strips the `image:` line from `ha-addon/config.yaml` (so Supervisor builds from your local `Dockerfile`), streams your updated source files over a binary `tar` pipe, runs `ha store reload`, rebuilds `local_smartlytze`, and restarts the app.
+
+### Manual fallback (`scp` + `tar`)
 
 1. **Copy updated files from your computer:**
    - **Windows PowerShell:**
      ```powershell
      $PI = "root@homeassistant.local"
-     cmd /c "tar -cf - --exclude=node_modules --exclude=.venv --exclude=__pycache__ --exclude=dist apps packages configs services/vision | ssh $PI tar -xf - -C /local_apps/smartlytze"
+     scp package.json package-lock.json tsconfig.base.json .dockerignore ha-addon/Dockerfile "${PI}:/local_apps/smartlytze/"
+     # Note: strip `image:` from config.yaml if you want Supervisor to build locally instead of pulling GHCR
+     cmd /c "tar -cf - --exclude=node_modules --exclude=.venv --exclude=__pycache__ --exclude=dist apps packages configs docker/entrypoint.sh ha-addon/run.sh services/vision | ssh $PI tar -xf - -C /local_apps/smartlytze"
      ```
    - **macOS / Linux:**
      ```bash
-     tar -cf - --exclude='node_modules' --exclude='.venv' --exclude='__pycache__' --exclude='dist' apps packages configs services/vision | ssh root@homeassistant.local "tar -xf - -C /local_apps/smartlytze"
+     PI="root@homeassistant.local"
+     scp package.json package-lock.json tsconfig.base.json .dockerignore ha-addon/Dockerfile "${PI}:/local_apps/smartlytze/"
+     tar -cf - --exclude='node_modules' --exclude='.venv' --exclude='__pycache__' --exclude='dist' apps packages configs docker/entrypoint.sh ha-addon/run.sh services/vision | ssh "$PI" "tar -xf - -C /local_apps/smartlytze"
      ```
 2. **Rebuild & restart the app:**
    - **UI:** Open SmartLytze's **Info** tab and click **Rebuild**, then **Restart**.

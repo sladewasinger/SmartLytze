@@ -2,9 +2,11 @@ import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   Box,
   Camera,
+  Copy,
   Layers,
   Lightbulb,
   Map as MapIcon,
+  Pencil,
   Plus,
   Save,
   Settings,
@@ -14,12 +16,16 @@ import {
 import {
   computeFloorBounds,
   detectEnclosedRooms,
+  duplicateLightFixture,
   feetToMeters,
   findRoomForPoint,
   formatArea,
   formatDistance,
   metersToFeet,
   polygonAreaAndCentroid,
+  updateWallEndpoint,
+  wallEndFromLengthAndAngle,
+  wallSegmentLengthAndAngleDeg,
   type CalibrationProfile,
   type CharucoBoardSpec,
   type DisplayUnits,
@@ -116,6 +122,21 @@ export function App() {
   inferenceRef.current = inferenceEnabled;
   const clapGatedRef = useRef(clapGated);
   clapGatedRef.current = clapGated;
+  const copiedLightRef = useRef<LightFixture | null>(null);
+  const pasteCountRef = useRef(0);
+  const selectedLightIdRef = useRef<string | null>(null);
+  selectedLightIdRef.current = selectedLightId;
+
+  const [showAddWallForm, setShowAddWallForm] = useState(false);
+  const [addWallMode, setAddWallMode] = useState<'length_angle' | 'coords'>('length_angle');
+  const [newWallStartM, setNewWallStartM] = useState<[number, number]>([0, 0]);
+  const [newWallEndM, setNewWallEndM] = useState<[number, number]>([3, 0]);
+  const [newWallLengthM, setNewWallLengthM] = useState(3);
+  const [newWallAngleDeg, setNewWallAngleDeg] = useState(0);
+  const [newWallKind, setNewWallKind] = useState<'wall' | 'divider'>('wall');
+  const [newWallBlocking, setNewWallBlocking] = useState<'pass_through' | 'opaque'>('pass_through');
+  const [newWallLabel, setNewWallLabel] = useState('');
+  const [keepCornersConnected, setKeepCornersConnected] = useState(true);
 
   const upsertFloorEntry = (entry: FloorEntry) => {
     setFloors((prev) => {
@@ -458,9 +479,9 @@ export function App() {
     const current = activeFloorRef.current;
     if (!current) return;
     const bounds = computeFloorBounds(current.walls, current.rooms, current.lights, current.defaultCeilingHeightM);
-    const lx = x ?? Number(bounds.centerX.toFixed(2));
-    const ly = y ?? Number(bounds.centerY.toFixed(2));
-    const lz = z ?? Number((current.defaultCeilingHeightM - 0.1).toFixed(2));
+    const lx = x ?? Number(bounds.centerX.toFixed(3));
+    const ly = y ?? Number(bounds.centerY.toFixed(3));
+    const lz = z ?? Number((current.defaultCeilingHeightM - 0.1).toFixed(3));
 
     const id = makeShortId('light');
     const defaultEntity =
@@ -502,6 +523,100 @@ export function App() {
       lights: prev.lights.filter((l) => l.id !== light.id),
     }));
     setSelectedLightId((prev) => (prev === light.id ? null : prev));
+  };
+
+  const duplicateLight = (source: LightFixture, offsetStep = 1): LightFixture | null => {
+    const current = activeFloorRef.current;
+    if (!current) return null;
+    const copy = duplicateLightFixture(source, current.lights, makeShortId('light'), offsetStep);
+    mutateActiveFloor((prev) => ({
+      ...prev,
+      lights: [...prev.lights, copy],
+    }));
+    setSelectedLightId(copy.id);
+    setSaveStatus({ text: `Duplicated "${copy.name}"`, isError: false });
+    return copy;
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || targetEl?.isContentEditable) {
+        return;
+      }
+      if (window.getSelection()?.toString()) return;
+
+      const key = e.key.toLowerCase();
+      if (key === 'c') {
+        const curLightId = selectedLightIdRef.current;
+        const found = activeFloorRef.current?.lights.find((l) => l.id === curLightId);
+        if (!found) return;
+        e.preventDefault();
+        copiedLightRef.current = {
+          ...found,
+          center: [found.center[0], found.center[1], found.center[2]],
+          ...(found.size ? { size: [found.size[0], found.size[1], found.size[2]] as Vec3 } : {}),
+        };
+        pasteCountRef.current = 0;
+        setSaveStatus({ text: `Copied "${found.name}" — press Ctrl+V to paste`, isError: false });
+      } else if (key === 'v') {
+        if (!copiedLightRef.current) return;
+        e.preventDefault();
+        pasteCountRef.current += 1;
+        duplicateLight(copiedLightRef.current, pasteCountRef.current);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const openAddWallForm = () => {
+    const current = activeFloorRef.current;
+    const refWall =
+      current?.walls.find((w) => w.id === selectedWallId) ??
+      current?.walls[current.walls.length - 1];
+    const start: [number, number] = refWall ? [refWall.b[0], refWall.b[1]] : [0, 0];
+    setNewWallStartM(start);
+    setNewWallEndM(wallEndFromLengthAndAngle(start, newWallLengthM, newWallAngleDeg));
+    setShowAddWallForm((prev) => !prev);
+  };
+
+  const handleAddManualWall = () => {
+    const a: [number, number] = [newWallStartM[0], newWallStartM[1]];
+    const b: [number, number] =
+      addWallMode === 'length_angle'
+        ? wallEndFromLengthAndAngle(a, newWallLengthM, newWallAngleDeg)
+        : [newWallEndM[0], newWallEndM[1]];
+
+    if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 0.05) {
+      setSaveStatus({ text: 'Wall length must be at least 0.05m.', isError: true });
+      return;
+    }
+
+    const newWall: WallSegment = {
+      id: makeShortId(newWallKind === 'divider' ? 'div' : 'w'),
+      a,
+      b,
+      kind: newWallKind,
+      blocking: newWallKind === 'divider' ? 'pass_through' : newWallBlocking,
+      heightM: null,
+      ...(newWallLabel.trim() ? { label: newWallLabel.trim() } : {}),
+    };
+
+    mutateActiveFloor((prev) => {
+      const nextWalls = [...prev.walls, newWall];
+      return {
+        ...prev,
+        walls: nextWalls,
+        rooms: detectEnclosedRooms(nextWalls, prev.rooms),
+      };
+    });
+    setSelectedWallId(newWall.id);
+    setNewWallStartM(b);
+    setNewWallEndM(wallEndFromLengthAndAngle(b, newWallLengthM, newWallAngleDeg));
+    setNewWallLabel('');
   };
 
   const handleMoveLight = (id: string, newCenter: Vec3) => {
@@ -587,8 +702,8 @@ export function App() {
   const selectedWall = activeFloor.walls.find((w) => w.id === selectedWallId) ?? null;
   const isImperial = activeFloor.units === 'ft';
 
-  const toDisp = (meters: number) => (isImperial ? Number(metersToFeet(meters).toFixed(3)) : meters);
-  const fromDisp = (val: number) => (isImperial ? Number(feetToMeters(val).toFixed(4)) : val);
+  const toDisp = (meters: number) => Number((isImperial ? metersToFeet(meters) : meters).toFixed(3));
+  const fromDisp = (val: number) => Number((isImperial ? feetToMeters(val) : val).toFixed(6));
   const unitSuffix = isImperial ? 'ft' : 'm';
 
   const entityCounts = new Map<string, number>();
@@ -637,17 +752,31 @@ export function App() {
             </div>
           </div>
         </div>
-        <button
-          className="btn danger"
-          style={{ flexShrink: 0 }}
-          title={`Delete ${light.name}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            deleteLight(light);
-          }}
-        >
-          <Trash2 size={14} />
-        </button>
+        <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+          <button
+            className="btn"
+            style={{ flexShrink: 0 }}
+            title={`Duplicate ${light.name}`}
+            aria-label={`Duplicate ${light.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              duplicateLight(light);
+            }}
+          >
+            <Copy size={14} />
+          </button>
+          <button
+            className="btn danger"
+            style={{ flexShrink: 0 }}
+            title={`Delete ${light.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              deleteLight(light);
+            }}
+          >
+            <Trash2 size={14} />
+          </button>
+        </div>
       </div>
     );
   };
@@ -775,6 +904,10 @@ export function App() {
               onSelectCamera={setSelectedCameraId}
               onChangeCalibrationWallRef={setCalibrationWallRef}
               onAddLightAt={(x, y, z) => addLightAt(x, y, z)}
+              onEditSelectedWall={() => {
+                setTab('room');
+                setMobilePane('room');
+              }}
             />
           ) : (
             <RoomViewport3D
@@ -880,101 +1013,446 @@ export function App() {
                 )}
               </div>
 
-              {/* Selected Wall Inspector */}
-              {selectedWall && (
-                <div className="card" style={{ borderColor: 'var(--accent)' }}>
-                  <div className="card-title">
-                    <span>
-                      Selected {selectedWall.kind === 'divider' ? 'Divider' : 'Wall'} (
-                      {formatDistance(
-                        Math.hypot(
-                          selectedWall.b[0] - selectedWall.a[0],
-                          selectedWall.b[1] - selectedWall.a[1],
-                        ),
-                        activeFloor.units,
-                      )}
-                      )
-                    </span>
-                    <button className="btn" onClick={() => setSelectedWallId(null)}>Done</button>
-                  </div>
-                  <div className="grid-2">
-                    <label className="field">
-                      Type
-                      <select
-                        value={selectedWall.kind}
-                        onChange={(e) =>
-                          mutateActiveFloor((prev) => ({
-                            ...prev,
-                            walls: prev.walls.map((w) =>
-                              w.id === selectedWall.id
-                                ? { ...w, kind: e.target.value as 'wall' | 'divider' }
-                                : w,
-                            ),
-                          }))
-                        }
+              {/* Walls & Dividers Manual Entry */}
+              <div className="card">
+                <div className="card-title">
+                  <span>Walls &amp; Dividers ({activeFloor.walls.length})</span>
+                  <button className="btn primary" onClick={openAddWallForm}>
+                    <Plus size={14} /> Add Wall
+                  </button>
+                </div>
+
+                {showAddWallForm && (
+                  <div
+                    className="card"
+                    style={{ background: 'var(--panel-alt)', borderColor: 'var(--accent)' }}
+                  >
+                    <div className="segmented">
+                      <button
+                        type="button"
+                        className={`seg-btn ${addWallMode === 'length_angle' ? 'active' : ''}`}
+                        onClick={() => setAddWallMode('length_angle')}
                       >
-                        <option value="wall">Physical Wall</option>
-                        <option value="divider">Invisible Room Divider</option>
-                      </select>
-                    </label>
-                    {selectedWall.kind === 'wall' && (
+                        Start + Length &amp; Angle
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${addWallMode === 'coords' ? 'active' : ''}`}
+                        onClick={() => setAddWallMode('coords')}
+                      >
+                        Start &amp; End Coords
+                      </button>
+                    </div>
+
+                    <div className="grid-2">
                       <label className="field">
-                        Pointing Behavior
+                        Start X ({unitSuffix})
+                        <NumberInput
+                          decimals={3}
+                          value={toDisp(newWallStartM[0])}
+                          onChange={(v) => setNewWallStartM((prev) => [fromDisp(v), prev[1]])}
+                        />
+                      </label>
+                      <label className="field">
+                        Start Y ({unitSuffix})
+                        <NumberInput
+                          decimals={3}
+                          value={toDisp(newWallStartM[1])}
+                          onChange={(v) => setNewWallStartM((prev) => [prev[0], fromDisp(v)])}
+                        />
+                      </label>
+                    </div>
+
+                    {addWallMode === 'length_angle' ? (
+                      <>
+                        <div className="grid-2">
+                          <label className="field">
+                            Length ({unitSuffix})
+                            <NumberInput
+                              min={isImperial ? 0.2 : 0.05}
+                              max={isImperial ? 300 : 100}
+                              decimals={3}
+                              value={toDisp(newWallLengthM)}
+                              onChange={(v) => setNewWallLengthM(Math.max(0.05, fromDisp(v)))}
+                            />
+                          </label>
+                          <label className="field">
+                            Angle (°)
+                            <NumberInput
+                              min={0}
+                              max={360}
+                              decimals={2}
+                              value={newWallAngleDeg}
+                              onChange={(v) => setNewWallAngleDeg(((v % 360) + 360) % 360)}
+                            />
+                          </label>
+                        </div>
+                        <div className="row" style={{ gap: 6 }}>
+                          {[
+                            { deg: 0, label: '0° E' },
+                            { deg: 90, label: '90° N' },
+                            { deg: 180, label: '180° W' },
+                            { deg: 270, label: '270° S' },
+                          ].map((dir) => (
+                            <button
+                              key={dir.deg}
+                              type="button"
+                              className={`btn ${Math.abs(newWallAngleDeg - dir.deg) < 0.5 ? 'primary' : ''}`}
+                              style={{ padding: '4px 8px', fontSize: 12 }}
+                              onClick={() => setNewWallAngleDeg(dir.deg)}
+                            >
+                              {dir.label}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="grid-2">
+                        <label className="field">
+                          End X ({unitSuffix})
+                          <NumberInput
+                            decimals={3}
+                            value={toDisp(newWallEndM[0])}
+                            onChange={(v) => setNewWallEndM((prev) => [fromDisp(v), prev[1]])}
+                          />
+                        </label>
+                        <label className="field">
+                          End Y ({unitSuffix})
+                          <NumberInput
+                            decimals={3}
+                            value={toDisp(newWallEndM[1])}
+                            onChange={(v) => setNewWallEndM((prev) => [prev[0], fromDisp(v)])}
+                          />
+                        </label>
+                      </div>
+                    )}
+
+                    <div className="grid-2">
+                      <label className="field">
+                        Type
                         <select
-                          value={selectedWall.blocking}
+                          value={newWallKind}
+                          onChange={(e) => setNewWallKind(e.target.value as 'wall' | 'divider')}
+                        >
+                          <option value="wall">Physical Wall</option>
+                          <option value="divider">Invisible Room Divider</option>
+                        </select>
+                      </label>
+                      {newWallKind === 'wall' && (
+                        <label className="field">
+                          Pointing Behavior
+                          <select
+                            value={newWallBlocking}
+                            onChange={(e) =>
+                              setNewWallBlocking(e.target.value as 'pass_through' | 'opaque')
+                            }
+                          >
+                            <option value="pass_through">Pass-Through</option>
+                            <option value="opaque">Opaque (Blocks)</option>
+                          </select>
+                        </label>
+                      )}
+                    </div>
+
+                    <label className="field">
+                      Wall Label (optional)
+                      <input
+                        placeholder="e.g. North Living Wall"
+                        value={newWallLabel}
+                        onChange={(e) => setNewWallLabel(e.target.value)}
+                      />
+                    </label>
+
+                    <div className="row">
+                      <button type="button" className="btn primary" onClick={handleAddManualWall}>
+                        <Plus size={14} /> Add Wall
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setShowAddWallForm(false)}
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {activeFloor.walls.length === 0 ? (
+                  <div className="muted">No walls on this floor yet. Add one manually or draw in 2D Blueprint.</div>
+                ) : (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                      maxHeight: 220,
+                      overflowY: 'auto',
+                    }}
+                  >
+                    {activeFloor.walls.map((w, idx) => {
+                      const lenM = Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]);
+                      return (
+                        <div
+                          key={w.id}
+                          className={`list-item ${selectedWallId === w.id ? 'selected' : ''}`}
+                          onClick={() => setSelectedWallId((prev) => (prev === w.id ? null : w.id))}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 600, fontSize: 13 }}>
+                              {w.label?.trim() ? w.label : `${w.kind === 'divider' ? 'Divider' : 'Wall'} #${idx + 1}`}{' '}
+                              <span className="muted mono">• {formatDistance(lenM, activeFloor.units)}</span>
+                            </div>
+                            <div className="muted mono">
+                              ({toDisp(w.a[0])}, {toDisp(w.a[1])}) → ({toDisp(w.b[0])}, {toDisp(w.b[1])}) {unitSuffix}
+                            </div>
+                          </div>
+                          <button
+                            className="btn danger"
+                            style={{ flexShrink: 0 }}
+                            title="Delete wall"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              mutateActiveFloor((prev) => {
+                                const nextWalls = prev.walls.filter((item) => item.id !== w.id);
+                                return {
+                                  ...prev,
+                                  walls: nextWalls,
+                                  rooms: detectEnclosedRooms(nextWalls, prev.rooms),
+                                };
+                              });
+                              setSelectedWallId((prev) => (prev === w.id ? null : prev));
+                            }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Selected Wall Inspector */}
+              {selectedWall && (() => {
+                const { lengthM, angleDeg } = wallSegmentLengthAndAngleDeg(selectedWall);
+                const applyEndpoint = (end: 'a' | 'b', nextPt: [number, number]) => {
+                  mutateActiveFloor((prev) => {
+                    const nextWalls = updateWallEndpoint(
+                      prev.walls,
+                      selectedWall.id,
+                      end,
+                      nextPt,
+                      keepCornersConnected,
+                    );
+                    return {
+                      ...prev,
+                      walls: nextWalls,
+                      rooms: detectEnclosedRooms(nextWalls, prev.rooms),
+                    };
+                  });
+                };
+                return (
+                  <div className="card" style={{ borderColor: 'var(--accent)' }}>
+                    <div className="card-title">
+                      <span>
+                        <Pencil size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                        Selected {selectedWall.kind === 'divider' ? 'Divider' : 'Wall'} (
+                        {formatDistance(lengthM, activeFloor.units)})
+                      </span>
+                      <button className="btn" onClick={() => setSelectedWallId(null)}>Done</button>
+                    </div>
+
+                    <div className="grid-2">
+                      <label className="field">
+                        Start X ({unitSuffix})
+                        <NumberInput
+                          key={`${selectedWall.id}-ax-${activeFloor.units}`}
+                          decimals={3}
+                          value={toDisp(selectedWall.a[0])}
+                          onChange={(v) => applyEndpoint('a', [fromDisp(v), selectedWall.a[1]])}
+                        />
+                      </label>
+                      <label className="field">
+                        Start Y ({unitSuffix})
+                        <NumberInput
+                          key={`${selectedWall.id}-ay-${activeFloor.units}`}
+                          decimals={3}
+                          value={toDisp(selectedWall.a[1])}
+                          onChange={(v) => applyEndpoint('a', [selectedWall.a[0], fromDisp(v)])}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid-2">
+                      <label className="field">
+                        End X ({unitSuffix})
+                        <NumberInput
+                          key={`${selectedWall.id}-bx-${activeFloor.units}`}
+                          decimals={3}
+                          value={toDisp(selectedWall.b[0])}
+                          onChange={(v) => applyEndpoint('b', [fromDisp(v), selectedWall.b[1]])}
+                        />
+                      </label>
+                      <label className="field">
+                        End Y ({unitSuffix})
+                        <NumberInput
+                          key={`${selectedWall.id}-by-${activeFloor.units}`}
+                          decimals={3}
+                          value={toDisp(selectedWall.b[1])}
+                          onChange={(v) => applyEndpoint('b', [selectedWall.b[0], fromDisp(v)])}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid-2">
+                      <label className="field">
+                        Length ({unitSuffix})
+                        <NumberInput
+                          key={`${selectedWall.id}-len-${activeFloor.units}`}
+                          min={isImperial ? 0.2 : 0.05}
+                          max={isImperial ? 300 : 100}
+                          decimals={3}
+                          value={toDisp(lengthM)}
+                          onChange={(v) => {
+                            const nextLenM = Math.max(0.05, fromDisp(v));
+                            applyEndpoint(
+                              'b',
+                              wallEndFromLengthAndAngle(selectedWall.a, nextLenM, angleDeg),
+                            );
+                          }}
+                        />
+                      </label>
+                      <label className="field">
+                        Angle (°)
+                        <NumberInput
+                          key={`${selectedWall.id}-ang`}
+                          min={0}
+                          max={360}
+                          decimals={2}
+                          value={Number(angleDeg.toFixed(2))}
+                          onChange={(v) =>
+                            applyEndpoint(
+                              'b',
+                              wallEndFromLengthAndAngle(selectedWall.a, lengthM, v),
+                            )
+                          }
+                        />
+                      </label>
+                    </div>
+
+                    <div className="row" style={{ gap: 6 }}>
+                      {[
+                        { deg: 0, label: '0°' },
+                        { deg: 90, label: '90°' },
+                        { deg: 180, label: '180°' },
+                        { deg: 270, label: '270°' },
+                      ].map((dir) => (
+                        <button
+                          key={dir.deg}
+                          type="button"
+                          className={`btn ${Math.abs(angleDeg - dir.deg) < 0.5 ? 'primary' : ''}`}
+                          style={{ padding: '4px 8px', fontSize: 12 }}
+                          onClick={() =>
+                            applyEndpoint(
+                              'b',
+                              wallEndFromLengthAndAngle(selectedWall.a, lengthM, dir.deg),
+                            )
+                          }
+                        >
+                          {dir.label}
+                        </button>
+                      ))}
+                      <label className="row" style={{ gap: 5, fontSize: 12, marginLeft: 'auto' }}>
+                        <input
+                          type="checkbox"
+                          checked={keepCornersConnected}
+                          onChange={(e) => setKeepCornersConnected(e.target.checked)}
+                          style={{ width: 'auto', minHeight: 0 }}
+                        />
+                        Keep connected corners attached
+                      </label>
+                    </div>
+
+                    <div className="grid-2">
+                      <label className="field">
+                        Type
+                        <select
+                          value={selectedWall.kind}
                           onChange={(e) =>
                             mutateActiveFloor((prev) => ({
                               ...prev,
                               walls: prev.walls.map((w) =>
                                 w.id === selectedWall.id
-                                  ? { ...w, blocking: e.target.value as 'pass_through' | 'opaque' }
+                                  ? { ...w, kind: e.target.value as 'wall' | 'divider' }
                                   : w,
                               ),
                             }))
                           }
                         >
-                          <option value="pass_through">Pass-Through (Point Through)</option>
-                          <option value="opaque">Opaque (Blocks Pointing)</option>
+                          <option value="wall">Physical Wall</option>
+                          <option value="divider">Invisible Room Divider</option>
                         </select>
                       </label>
-                    )}
+                      {selectedWall.kind === 'wall' && (
+                        <label className="field">
+                          Pointing Behavior
+                          <select
+                            value={selectedWall.blocking}
+                            onChange={(e) =>
+                              mutateActiveFloor((prev) => ({
+                                ...prev,
+                                walls: prev.walls.map((w) =>
+                                  w.id === selectedWall.id
+                                    ? { ...w, blocking: e.target.value as 'pass_through' | 'opaque' }
+                                    : w,
+                                ),
+                              }))
+                            }
+                          >
+                            <option value="pass_through">Pass-Through (Point Through)</option>
+                            <option value="opaque">Opaque (Blocks Pointing)</option>
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                    <div className="row">
+                      <label className="field" style={{ flex: 1 }}>
+                        Wall Label (optional)
+                        <input
+                          placeholder="e.g. North Kitchen Wall"
+                          value={selectedWall.label ?? ''}
+                          onChange={(e) =>
+                            mutateActiveFloor((prev) => ({
+                              ...prev,
+                              walls: prev.walls.map((w) =>
+                                w.id === selectedWall.id ? { ...w, label: e.target.value } : w,
+                              ),
+                            }))
+                          }
+                        />
+                      </label>
+                      <button
+                        className="btn danger"
+                        style={{ alignSelf: 'flex-end' }}
+                        onClick={() => {
+                          mutateActiveFloor((prev) => {
+                            const nextWalls = prev.walls.filter((w) => w.id !== selectedWall.id);
+                            return {
+                              ...prev,
+                              walls: nextWalls,
+                              rooms: detectEnclosedRooms(nextWalls, prev.rooms),
+                            };
+                          });
+                          setSelectedWallId(null);
+                        }}
+                      >
+                        <Trash2 size={14} /> Delete
+                      </button>
+                    </div>
                   </div>
-                  <div className="row">
-                    <label className="field" style={{ flex: 1 }}>
-                      Wall Label (optional)
-                      <input
-                        placeholder="e.g. North Kitchen Wall"
-                        value={selectedWall.label ?? ''}
-                        onChange={(e) =>
-                          mutateActiveFloor((prev) => ({
-                            ...prev,
-                            walls: prev.walls.map((w) =>
-                              w.id === selectedWall.id ? { ...w, label: e.target.value } : w,
-                            ),
-                          }))
-                        }
-                      />
-                    </label>
-                    <button
-                      className="btn danger"
-                      style={{ alignSelf: 'flex-end' }}
-                      onClick={() => {
-                        mutateActiveFloor((prev) => {
-                          const nextWalls = prev.walls.filter((w) => w.id !== selectedWall.id);
-                          return {
-                            ...prev,
-                            walls: nextWalls,
-                            rooms: detectEnclosedRooms(nextWalls, prev.rooms),
-                          };
-                        });
-                        setSelectedWallId(null);
-                      }}
-                    >
-                      <Trash2 size={14} /> Delete
-                    </button>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Lights Grouped by Room */}
               <div className="card">
@@ -1026,6 +1504,13 @@ export function App() {
                       <div className="card-title">
                         <span>Editing: {selectedLight.name}</span>
                         <div className="row">
+                          <button
+                            className="btn"
+                            onClick={() => duplicateLight(selectedLight)}
+                            title="Duplicate this light (or Ctrl+C / Ctrl+V)"
+                          >
+                            <Copy size={14} /> Duplicate
+                          </button>
                           <button
                             className={`btn ${selectedLight.enabled ? '' : 'warn'}`}
                             onClick={() =>
@@ -1308,7 +1793,7 @@ export function App() {
                     <NumberInput
                       min={isImperial ? 3.6 : 1.1}
                       max={isImperial ? 32 : 10}
-                      decimals={2}
+                      decimals={3}
                       value={toDisp(activeFloor.defaultCeilingHeightM)}
                       onChange={(val) =>
                         updateFloor({ defaultCeilingHeightM: Math.max(1.1, fromDisp(val)) })

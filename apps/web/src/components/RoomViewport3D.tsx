@@ -789,8 +789,8 @@ export function RoomViewport3D({
           <span style={{ fontWeight: 600, fontSize: 13 }}>{selectedLight.name}</span>
           <span className="muted mono">
             {selectedLight.shape === 'sphere'
-              ? `r = ${(selectedLight.radius ?? 0.22).toFixed(2)}m`
-              : `${(selectedLight.size ?? [0.4, 0.4, 0.2]).map((v) => v.toFixed(2)).join('×')}m`}
+              ? `r = ${Number((selectedLight.radius ?? 0.22).toFixed(3))}m`
+              : `${(selectedLight.size ?? [0.4, 0.4, 0.2]).map((v) => Number(v.toFixed(3))).join('×')}m`}
           </span>
           <div className="row">
             <button

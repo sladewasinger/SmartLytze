@@ -9,13 +9,22 @@ import {
   computeWallSegmentBoardGeometry,
   createSampleMainFloor,
   detectEnclosedRooms,
+  duplicateLightFixture,
+  feetToMeters,
   findRoomForPoint,
   formatDistance,
+  formatNumericInput,
   getWallCornersRoom,
   getWallSegmentCorners3d,
+  metersToFeet,
+  parseNumericInput,
   roomToThreeJs,
   selectPointingTarget,
+  shouldSyncNumericInputValue,
   threeJsToRoom,
+  updateWallEndpoint,
+  wallEndFromLengthAndAngle,
+  wallSegmentLengthAndAngleDeg,
   type LightFixture,
   type WallSegment,
 } from './index.js';
@@ -334,4 +343,93 @@ test('selectPointingTarget blocks rays through opaque walls but allows pass-thro
   const throughOpening = selectPointingTarget(origin, dir, [kitchenLight], 12, 3.0, openwayWalls, 2.5);
   assert.equal(throughOpening.status, 'selected');
   assert.equal(throughOpening.selectedEntityId, 'light.kitchen');
+});
+
+test('numeric input helpers allow empty/partial drafts and 3-decimal precision without snapping', () => {
+  assert.equal(parseNumericInput(''), null);
+  assert.equal(parseNumericInput('   '), null);
+  assert.equal(parseNumericInput('-'), null);
+  assert.equal(parseNumericInput('.'), null);
+  assert.equal(parseNumericInput('2.'), 2);
+  assert.equal(parseNumericInput('2.347'), 2.347);
+  assert.equal(parseNumericInput('2.347', true), null);
+  assert.equal(parseNumericInput('14', true), 14);
+
+  assert.equal(formatNumericInput(2.347, 3), '2.347');
+  assert.equal(formatNumericInput(4.0, 3), '4');
+  assert.equal(formatDistance(2.347, 'm'), '2.347m');
+  assert.equal(formatDistance(4.0, 'm'), '4m');
+
+  // While focused and prop unchanged (e.g. user cleared input to ""), never force-sync
+  assert.equal(shouldSyncNumericInputValue(4.0, 4.0, 4.0, true, 3), false);
+
+  // Imperial round-trip (2.347 ft -> m -> ft) stays within tolerance while focused
+  const roundTrippedFt = Number(metersToFeet(Number(feetToMeters(2.347).toFixed(6))).toFixed(3));
+  assert.equal(shouldSyncNumericInputValue(roundTrippedFt, 4.0, 2.347, true, 3), false);
+
+  // External change (e.g. 3D gizmo drag) syncs even while focused
+  assert.equal(shouldSyncNumericInputValue(5.5, 4.0, 4.0, true, 3), true);
+
+  // Blurring always syncs normalized value
+  assert.equal(shouldSyncNumericInputValue(4.0, 4.0, 4.0, false, 3), true);
+});
+
+test('wall geometry & endpoint updates support 3-decimal precision and connected corners', () => {
+  const walls: WallSegment[] = [
+    { id: 'w1', a: [0, 0], b: [4, 0], kind: 'wall', blocking: 'pass_through', heightM: null },
+    { id: 'w2', a: [4, 0], b: [4, 3], kind: 'wall', blocking: 'pass_through', heightM: null },
+    { id: 'w3', a: [4, 3], b: [0, 3], kind: 'wall', blocking: 'pass_through', heightM: null },
+    { id: 'w4', a: [0, 3], b: [0, 0], kind: 'wall', blocking: 'pass_through', heightM: null },
+  ];
+
+  const { lengthM, angleDeg } = wallSegmentLengthAndAngleDeg(walls[0]);
+  assert.equal(lengthM, 4);
+  assert.equal(angleDeg, 0);
+
+  const nextEnd = wallEndFromLengthAndAngle(walls[0].a, 2.347, 0);
+  assert.deepEqual(nextEnd, [2.347, 0]);
+
+  // Moving w1.b with moveConnected=true also moves w2.a to [2.347, 0]
+  const connected = updateWallEndpoint(walls, 'w1', 'b', nextEnd, true);
+  assert.deepEqual(connected[0].b, [2.347, 0]);
+  assert.deepEqual(connected[1].a, [2.347, 0]);
+  assert.equal(detectEnclosedRooms(connected, []).length, 1);
+
+  // Moving with moveConnected=false leaves w2.a untouched
+  const detached = updateWallEndpoint(walls, 'w1', 'b', nextEnd, false);
+  assert.deepEqual(detached[0].b, [2.347, 0]);
+  assert.deepEqual(detached[1].a, [4, 0]);
+
+  // Rejects collapsing a wall below 0.05m
+  const collapsed = updateWallEndpoint(walls, 'w1', 'b', [0.01, 0], true);
+  assert.deepEqual(collapsed[0].b, [4, 0]);
+});
+
+test('duplicateLightFixture names copies sequentially, offsets X by 0.3m, and clones properties', () => {
+  const original: LightFixture = {
+    id: 'l-1',
+    name: 'Kitchen Bar',
+    entityId: 'light.kitchen_bar',
+    shape: 'box',
+    center: [2.123, 1.456, 2.4],
+    size: [1.2, 0.25, 0.15],
+    enabled: false,
+    actionOverride: 'turn_on',
+    clapCountOverride: 2,
+  };
+
+  const copy1 = duplicateLightFixture(original, [original], 'l-2', 1);
+  assert.equal(copy1.id, 'l-2');
+  assert.equal(copy1.name, 'Kitchen Bar (Copy)');
+  assert.deepEqual(copy1.center, [2.423, 1.456, 2.4]);
+  assert.deepEqual(copy1.size, [1.2, 0.25, 0.15]);
+  assert.notEqual(copy1.size, original.size);
+  assert.equal(copy1.entityId, 'light.kitchen_bar');
+  assert.equal(copy1.enabled, false);
+  assert.equal(copy1.actionOverride, 'turn_on');
+  assert.equal(copy1.clapCountOverride, 2);
+
+  const copy2 = duplicateLightFixture(original, [original, copy1], 'l-3', 2);
+  assert.equal(copy2.name, 'Kitchen Bar (Copy 2)');
+  assert.deepEqual(copy2.center, [2.723, 1.456, 2.4]);
 });

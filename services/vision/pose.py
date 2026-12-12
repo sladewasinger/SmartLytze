@@ -70,6 +70,7 @@ class PoseEstimator:
         self._camera_locks: dict[str, threading.Lock] = {}
         self._last_ts_ms: dict[str, int] = {}
         self._load_error: str | None = None
+        self._downloading: bool = False
         self._lock = threading.Lock()
         self._download_lock = threading.Lock()
         self._cache: dict[str, tuple[float, int | None, dict[str, Any] | None]] = {}
@@ -80,7 +81,11 @@ class PoseEstimator:
     def _create_landmarker(self, video_mode: bool) -> Any:
         import mediapipe as mp
 
-        base_opts = mp.tasks.BaseOptions(model_asset_path=self.model_path)
+        delegate_enum = getattr(mp.tasks.BaseOptions, "Delegate", None)
+        base_kwargs: dict[str, Any] = {"model_asset_path": self.model_path}
+        if delegate_enum is not None and hasattr(delegate_enum, "CPU"):
+            base_kwargs["delegate"] = delegate_enum.CPU
+        base_opts = mp.tasks.BaseOptions(**base_kwargs)
         mode = (
             mp.tasks.vision.RunningMode.VIDEO
             if video_mode
@@ -121,12 +126,18 @@ class PoseEstimator:
                 return False
             with self._download_lock:
                 if not os.path.exists(target_path):
+                    with self._lock:
+                        self._downloading = True
+                        self._load_error = None
                     try:
                         self._download_model_atomic(cleaned, target_path)
                     except Exception as exc:
                         with self._lock:
                             self._load_error = f"Model download failed ({cleaned}): {exc}"
                         return False
+                    finally:
+                        with self._lock:
+                            self._downloading = False
         self.close_all()
         with self._lock:
             self.model_variant = cleaned
@@ -141,16 +152,24 @@ class PoseEstimator:
             variant = self.model_variant
             target_path = self.model_path
 
+        downloaded_now = False
         if not os.path.exists(target_path):
             if allow_download:
                 with self._download_lock:
                     if not os.path.exists(target_path):
+                        with self._lock:
+                            self._downloading = True
+                            self._load_error = None
                         try:
                             self._download_model_atomic(variant, target_path)
+                            downloaded_now = True
                         except Exception as exc:
                             with self._lock:
                                 self._load_error = f"Model download failed: {exc}"
                             return False
+                        finally:
+                            with self._lock:
+                                self._downloading = False
             else:
                 # Gracefully fall back to any already-downloaded model variant on disk
                 fallback_found: tuple[str, str] | None = None
@@ -163,7 +182,7 @@ class PoseEstimator:
                     return False
                 with self._lock:
                     self.model_variant, self.model_path = fallback_found
-                    target_path = self.model_path
+                    variant, target_path = fallback_found
 
         with self._lock:
             if self._image_landmarker is not None:
@@ -174,7 +193,8 @@ class PoseEstimator:
                 return True
             except Exception as exc:
                 self._load_error = str(exc)
-                if allow_download and os.path.exists(target_path):
+                logger.error("Failed to initialize MediaPipe PoseLandmarker (%s): %s", variant, exc)
+                if downloaded_now and not isinstance(exc, (ImportError, OSError)) and os.path.exists(target_path):
                     # Remove potentially corrupt/truncated model file so next download retries cleanly
                     try:
                         os.remove(target_path)
@@ -227,6 +247,7 @@ class PoseEstimator:
             loaded = self._image_landmarker is not None or len(self._video_landmarkers) > 0
             trackers = list(self._video_landmarkers.keys())
             err = self._load_error
+            downloading = self._downloading
             variant = self.model_variant
             model_path = self.model_path
         downloaded = [v for v in POSE_MODEL_URLS if os.path.exists(self._path_for_variant(v))]
@@ -237,6 +258,7 @@ class PoseEstimator:
             "modelPresent": os.path.exists(model_path),
             "modelPath": model_path,
             "loaded": loaded,
+            "downloading": downloading,
             "videoTrackers": trackers,
             "error": err,
         }

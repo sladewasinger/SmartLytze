@@ -18,6 +18,7 @@ import {
   Minus,
   MousePointer,
   PenLine,
+  Pencil,
   Plus,
   Ruler,
   Scissors,
@@ -44,6 +45,7 @@ import {
   type WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
 import { apiUrl } from '../api';
+import { NumberInput } from './NumberInput';
 
 type BlueprintTool =
   | 'select'
@@ -76,6 +78,7 @@ interface Props {
   onSelectCamera?: (cameraId: string) => void;
   onChangeCalibrationWallRef?: (ref: WallSegmentCalibrationRef) => void;
   onAddLightAt: (x: number, y: number, z: number) => void;
+  onEditSelectedWall?: () => void;
 }
 
 function makeWallId(prefix = 'w'): string {
@@ -117,6 +120,7 @@ export function FloorplanBlueprint2D({
   onSelectCamera,
   onChangeCalibrationWallRef,
   onAddLightAt,
+  onEditSelectedWall,
 }: Props) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [size, setSize] = useState({ w: 800, h: 600 });
@@ -143,8 +147,12 @@ export function FloorplanBlueprint2D({
   // Backdrop trace & 2-point scale states
   const [showBackdropPanel, setShowBackdropPanel] = useState(false);
   const [scalePts, setScalePts] = useState<Vec2[]>([]);
-  const [scaleRealDistInput, setScaleRealDistInput] = useState('5');
+  const [scaleRealDistM, setScaleRealDistM] = useState(5.0);
   const [backdropBusy, setBackdropBusy] = useState(false);
+
+  const isImperial = floor.units === 'ft';
+  const toDisp = (m: number) => Number((isImperial ? metersToFeet(m) : m).toFixed(3));
+  const fromDisp = (v: number) => Number((isImperial ? feetToMeters(v) : v).toFixed(6));
 
   const bounds = useMemo(
     () =>
@@ -392,13 +400,8 @@ export function FloorplanBlueprint2D({
         if (floor.backdrop && pxDist > 5) {
           const worldDistOld = Math.hypot(next[1][0] - next[0][0], next[1][1] - next[0][1]);
           const imagePxDist = worldDistOld / floor.backdrop.metersPerPixel;
-          const parsedInput = Number.parseFloat(scaleRealDistInput);
           const realMeters =
-            Number.isFinite(parsedInput) && parsedInput > 0.05
-              ? floor.units === 'ft'
-                ? feetToMeters(parsedInput)
-                : parsedInput
-              : 5.0;
+            Number.isFinite(scaleRealDistM) && scaleRealDistM > 0.05 ? scaleRealDistM : 5.0;
           const nextMpp = realMeters / Math.max(imagePxDist, 1);
           onUpdateFloor((prev) =>
             prev.backdrop
@@ -477,7 +480,7 @@ export function FloorplanBlueprint2D({
       const snapped = snapPoint(worldRaw);
       const room = findRoomForPoint(snapped, floor.rooms);
       const ceil = room?.ceilingHeightM ?? floor.defaultCeilingHeightM;
-      onAddLightAt(Number(snapped[0].toFixed(2)), Number(snapped[1].toFixed(2)), Number((ceil - 0.1).toFixed(2)));
+      onAddLightAt(Number(snapped[0].toFixed(3)), Number(snapped[1].toFixed(3)), Number((ceil - 0.1).toFixed(3)));
       setTool('select');
       return;
     }
@@ -599,7 +602,7 @@ export function FloorplanBlueprint2D({
         ...prev,
         lights: prev.lights.map((l) =>
           l.id === dragState.lightId
-            ? { ...l, center: [Number(snapped[0].toFixed(2)), Number(snapped[1].toFixed(2)), l.center[2]] }
+            ? { ...l, center: [Number(snapped[0].toFixed(3)), Number(snapped[1].toFixed(3)), l.center[2]] }
             : l,
         ),
       }));
@@ -886,7 +889,7 @@ export function FloorplanBlueprint2D({
                   <>
                     <circle cx={ax} cy={ay} r={6} fill="#0f172a" stroke={strokeColor} strokeWidth={2.5} />
                     <circle cx={bx} cy={by} r={6} fill="#0f172a" stroke={strokeColor} strokeWidth={2.5} />
-                    <rect x={mx - 28} y={my - 22} width={56} height={18} rx={5} fill="rgba(11,15,23,0.9)" stroke={strokeColor} strokeWidth={1} />
+                    <rect x={mx - 36} y={my - 22} width={72} height={18} rx={5} fill="rgba(11,15,23,0.9)" stroke={strokeColor} strokeWidth={1} />
                     <text x={mx} y={my - 9} textAnchor="middle" fill="#e2e8f0" fontSize={11} fontWeight={600}>
                       {formatDistance(lenM, floor.units)}
                     </text>
@@ -916,9 +919,9 @@ export function FloorplanBlueprint2D({
               <circle cx={ax} cy={ay} r={5} fill="#38bdf8" />
               <circle cx={bx} cy={by} r={5} fill="#38bdf8" />
               <rect
-                x={(ax + bx) / 2 - 30}
+                x={(ax + bx) / 2 - 36}
                 y={(ay + by) / 2 - 22}
-                width={60}
+                width={72}
                 height={18}
                 rx={5}
                 fill="rgba(11,15,23,0.92)"
@@ -1163,40 +1166,34 @@ export function FloorplanBlueprint2D({
       {tool === 'stamp_room' && (
         <div className="blueprint-subbar">
           <span className="muted">Room size ({floor.units}):</span>
-          <input
-            type="number"
-            step="0.1"
-            style={{ width: 72 }}
-            value={
-              floor.units === 'ft'
-                ? Number(metersToFeet(stampSizeM.w).toFixed(2))
-                : stampSizeM.w
-            }
-            onChange={(e) => {
-              const v = Number(e.target.value) || 1;
+          <NumberInput
+            min={isImperial ? 1 : 0.3}
+            max={isImperial ? 160 : 50}
+            decimals={3}
+            style={{ width: 84 }}
+            ariaLabel="Room width"
+            value={toDisp(stampSizeM.w)}
+            onChange={(v) =>
               setStampSizeM((s) => ({
                 ...s,
-                w: Math.max(0.6, floor.units === 'ft' ? feetToMeters(v) : v),
-              }));
-            }}
+                w: Math.max(0.3, fromDisp(v)),
+              }))
+            }
           />
           <span className="muted">×</span>
-          <input
-            type="number"
-            step="0.1"
-            style={{ width: 72 }}
-            value={
-              floor.units === 'ft'
-                ? Number(metersToFeet(stampSizeM.d).toFixed(2))
-                : stampSizeM.d
-            }
-            onChange={(e) => {
-              const v = Number(e.target.value) || 1;
+          <NumberInput
+            min={isImperial ? 1 : 0.3}
+            max={isImperial ? 160 : 50}
+            decimals={3}
+            style={{ width: 84 }}
+            ariaLabel="Room depth"
+            value={toDisp(stampSizeM.d)}
+            onChange={(v) =>
               setStampSizeM((s) => ({
                 ...s,
-                d: Math.max(0.6, floor.units === 'ft' ? feetToMeters(v) : v),
-              }));
-            }}
+                d: Math.max(0.3, fromDisp(v)),
+              }))
+            }
           />
           <span className="muted">Click blueprint to place</span>
         </div>
@@ -1205,19 +1202,14 @@ export function FloorplanBlueprint2D({
       {tool === 'punch_opening' && (
         <div className="blueprint-subbar">
           <span className="muted">Opening width ({floor.units}):</span>
-          <input
-            type="number"
-            step="0.1"
-            style={{ width: 72 }}
-            value={
-              floor.units === 'ft'
-                ? Number(metersToFeet(openingWidthM).toFixed(2))
-                : openingWidthM
-            }
-            onChange={(e) => {
-              const v = Number(e.target.value) || 0.8;
-              setOpeningWidthM(Math.max(0.3, floor.units === 'ft' ? feetToMeters(v) : v));
-            }}
+          <NumberInput
+            min={isImperial ? 0.5 : 0.15}
+            max={isImperial ? 65 : 20}
+            decimals={3}
+            style={{ width: 84 }}
+            ariaLabel="Opening width"
+            value={toDisp(openingWidthM)}
+            onChange={(v) => setOpeningWidthM(Math.max(0.15, fromDisp(v)))}
           />
           <label className="row" style={{ gap: 5, fontSize: 12 }}>
             <input
@@ -1293,12 +1285,13 @@ export function FloorplanBlueprint2D({
                 />
               </label>
               <div className="row">
-                <input
-                  type="number"
-                  step="0.5"
-                  style={{ width: 78 }}
-                  value={scaleRealDistInput}
-                  onChange={(e) => setScaleRealDistInput(e.target.value)}
+                <NumberInput
+                  min={0.05}
+                  max={500}
+                  decimals={3}
+                  style={{ width: 84 }}
+                  value={toDisp(scaleRealDistM)}
+                  onChange={(v) => setScaleRealDistM(Math.max(0.05, fromDisp(v)))}
                   title={`Known wall length (${floor.units})`}
                 />
                 <button
@@ -1316,13 +1309,12 @@ export function FloorplanBlueprint2D({
               </div>
               <div className="grid-2">
                 <label className="field">
-                  Offset X (m)
-                  <input
-                    type="number"
-                    step="0.2"
-                    value={floor.backdrop.originM[0]}
-                    onChange={(e) => {
-                      const x = Number(e.target.value) || 0;
+                  Offset X ({floor.units})
+                  <NumberInput
+                    decimals={3}
+                    value={toDisp(floor.backdrop.originM[0])}
+                    onChange={(v) => {
+                      const x = fromDisp(v);
                       onUpdateFloor((prev) =>
                         prev.backdrop
                           ? { ...prev, backdrop: { ...prev.backdrop, originM: [x, prev.backdrop.originM[1]] } }
@@ -1332,13 +1324,12 @@ export function FloorplanBlueprint2D({
                   />
                 </label>
                 <label className="field">
-                  Offset Y (m)
-                  <input
-                    type="number"
-                    step="0.2"
-                    value={floor.backdrop.originM[1]}
-                    onChange={(e) => {
-                      const y = Number(e.target.value) || 0;
+                  Offset Y ({floor.units})
+                  <NumberInput
+                    decimals={3}
+                    value={toDisp(floor.backdrop.originM[1])}
+                    onChange={(v) => {
+                      const y = fromDisp(v);
                       onUpdateFloor((prev) =>
                         prev.backdrop
                           ? { ...prev, backdrop: { ...prev.backdrop, originM: [prev.backdrop.originM[0], y] } }
@@ -1364,6 +1355,11 @@ export function FloorplanBlueprint2D({
             )}
             )
           </span>
+          {onEditSelectedWall && (
+            <button className="btn primary" onClick={onEditSelectedWall}>
+              <Pencil size={14} /> Edit Coords
+            </button>
+          )}
           {selectedWall.kind === 'wall' && (
             <button
               className={`btn ${selectedWall.blocking === 'opaque' ? 'danger' : 'success'}`}
@@ -1394,6 +1390,11 @@ export function FloorplanBlueprint2D({
               }
             >
               <FlipHorizontal size={14} /> Flip Cal Side
+            </button>
+          )}
+          {onEditSelectedWall && (
+            <button className="btn primary" onClick={onEditSelectedWall}>
+              <Pencil size={14} /> Edit Coords
             </button>
           )}
           {selectedWall.kind === 'wall' && (

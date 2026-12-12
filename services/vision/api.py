@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 from contextlib import asynccontextmanager
+import logging
 import os
 import threading
 import time
@@ -56,9 +57,24 @@ pose_estimator = PoseEstimator(MODEL_DIR)
 pose_filter = TemporalPoseFilter()
 
 
+def _prewarm_pose_model() -> None:
+    if shutdown_event.is_set():
+        return
+    log = logging.getLogger("uvicorn.error")
+    ok = pose_estimator.ensure_loaded(allow_download=True)
+    st = pose_estimator.status()
+    if ok:
+        log.info("PoseLandmarker ready (%s)", st.get("modelVariant"))
+    else:
+        log.error("PoseLandmarker unavailable (%s): %s", st.get("modelVariant"), st.get("error"))
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     shutdown_event.clear()
+    auto_dl = os.environ.get("POSE_AUTO_DOWNLOAD", "true").strip().lower() not in ("0", "false", "no")
+    if auto_dl:
+        threading.Thread(target=_prewarm_pose_model, name="pose-model-prewarm", daemon=True).start()
     try:
         yield
     finally:
@@ -387,6 +403,18 @@ def set_sim_mode(camera_id: str, req: SimModeRequest) -> dict[str, Any]:
     )
 
 
+def _pose_unavailable_message(st: dict[str, Any]) -> str:
+    if st.get("error"):
+        return f"POSE ERROR: {st['error']}"
+    if st.get("downloading"):
+        return f"POSE: DOWNLOADING {str(st.get('modelVariant', '')).upper()} MODEL..."
+    if not st.get("loaded"):
+        if not st.get("modelPresent"):
+            return f"POSE: MODEL NOT DOWNLOADED ({st.get('modelVariant')})"
+        return f"POSE: LOADING {str(st.get('modelVariant', '')).upper()} MODEL..."
+    return "POSE: READY (no person detected)"
+
+
 def _render_overlay_frame(
     cam: CameraStream,
     frame: np.ndarray,
@@ -437,12 +465,7 @@ def _render_overlay_frame(
                     pt["arm"] if pt else None,
                 )
             else:
-                st = pose_estimator.status()
-                msg = (
-                    f"POSE ERROR: {st['error']}"
-                    if st.get("error")
-                    else "POSE: READY (no person detected)"
-                )
+                msg = _pose_unavailable_message(pose_estimator.status())
                 frame = draw_pose_overlay(frame, None, msg)
 
     if max_width is not None:

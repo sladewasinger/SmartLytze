@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import {
+  formatNumericInput,
+  parseNumericInput,
+  shouldSyncNumericInputValue,
+} from '@smartlytze/contracts';
 
 interface NumberInputProps {
   value: number;
@@ -9,10 +14,11 @@ interface NumberInputProps {
   integer?: boolean;
   accentColor?: string;
   placeholder?: string;
+  style?: CSSProperties;
+  className?: string;
+  title?: string;
+  ariaLabel?: string;
 }
-
-const INT_RE = /^-?\d+$/;
-const DEC_RE = /^-?(?:\d+\.?\d*|\.\d+)$/;
 
 /**
  * Controlled numeric text input that always lets you backspace completely to empty,
@@ -24,54 +30,65 @@ export function NumberInput({
   onChange,
   min,
   max,
-  decimals = 4,
+  decimals = 3,
   integer = false,
   accentColor,
   placeholder,
+  style,
+  className,
+  title,
+  ariaLabel,
 }: NumberInputProps) {
-  const format = (n: number) =>
-    integer ? String(Math.round(n)) : String(Number(n.toFixed(decimals)));
+  const format = (n: number) => formatNumericInput(n, decimals, integer);
 
   const [text, setText] = useState(() => format(value));
   const [focused, setFocused] = useState(false);
   const lastEmittedRef = useRef<number>(value);
+  const prevValueRef = useRef<number>(value);
 
   useEffect(() => {
-    if (!focused) {
-      lastEmittedRef.current = value;
-      setText(format(value));
-    } else if (Math.abs(value - lastEmittedRef.current) > 1e-6) {
-      // Genuine external update (e.g. 3D gizmo drag) while input happens to be focused
+    const needsSync = shouldSyncNumericInputValue(
+      value,
+      prevValueRef.current,
+      lastEmittedRef.current,
+      focused,
+      decimals,
+    );
+    prevValueRef.current = value;
+    if (needsSync) {
       lastEmittedRef.current = value;
       setText(format(value));
     }
   }, [value, focused, decimals, integer]);
 
-  const parseStrict = (raw: string): number | null => {
-    const trimmed = raw.trim();
-    if (trimmed === '') return null;
-    if (integer) {
-      if (!INT_RE.test(trimmed)) return null;
-      const n = Number.parseInt(trimmed, 10);
-      return Number.isFinite(n) ? n : null;
-    }
-    if (!DEC_RE.test(trimmed)) return null;
-    const n = Number.parseFloat(trimmed);
-    return Number.isFinite(n) ? n : null;
-  };
+  const mergedStyle: CSSProperties | undefined =
+    accentColor || style
+      ? {
+          ...style,
+          ...(accentColor ? { borderLeft: `4px solid ${accentColor}` } : {}),
+        }
+      : undefined;
 
   return (
     <input
       type="text"
       inputMode={integer ? 'numeric' : 'decimal'}
       placeholder={placeholder}
+      className={className}
+      title={title}
+      aria-label={ariaLabel}
       value={text}
-      style={accentColor ? { borderLeft: `4px solid ${accentColor}` } : undefined}
+      style={mergedStyle}
       onFocus={() => setFocused(true)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur();
+        }
+      }}
       onChange={(e) => {
         const raw = e.target.value;
         setText(raw);
-        const parsed = parseStrict(raw);
+        const parsed = parseNumericInput(raw, integer);
         if (parsed === null) return;
         if (min !== undefined && parsed < min) return;
         if (max !== undefined && parsed > max) return;
@@ -80,7 +97,7 @@ export function NumberInput({
       }}
       onBlur={() => {
         setFocused(false);
-        const parsed = parseStrict(text);
+        const parsed = parseNumericInput(text, integer);
         if (parsed === null) {
           setText(format(value));
           return;

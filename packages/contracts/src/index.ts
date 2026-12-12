@@ -1319,7 +1319,7 @@ export function feetToMeters(feet: number): number {
 export function formatDistance(meters: number, units: DisplayUnits): string {
   if (!Number.isFinite(meters)) return '0';
   if (units === 'm') {
-    return `${meters.toFixed(2)}m`;
+    return `${Number(meters.toFixed(3))}m`;
   }
   const totalInches = Math.round((meters / METERS_PER_FOOT) * 12);
   const sign = totalInches < 0 ? '-' : '';
@@ -1430,4 +1430,133 @@ export function createSampleMainFloor(): FloorConfig {
       },
     ],
   });
+}
+
+// ============================================================================
+// Numeric Input, Precision Wall Geometry & Light Duplication Helpers
+// ============================================================================
+
+const INT_INPUT_RE = /^-?\d+$/;
+const DEC_INPUT_RE = /^-?(?:\d+\.?\d*|\.\d+)$/;
+
+export function parseNumericInput(raw: string, integer = false): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  if (integer) {
+    if (!INT_INPUT_RE.test(trimmed)) return null;
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (!DEC_INPUT_RE.test(trimmed)) return null;
+  const n = Number.parseFloat(trimmed);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function formatNumericInput(value: number, decimals = 3, integer = false): string {
+  if (!Number.isFinite(value)) return '';
+  if (integer) return String(Math.round(value));
+  return String(Number(value.toFixed(decimals)));
+}
+
+export function shouldSyncNumericInputValue(
+  value: number,
+  prevValue: number,
+  lastEmitted: number,
+  focused: boolean,
+  decimals = 3,
+): boolean {
+  if (!focused) return true;
+  if (value === prevValue) return false;
+  const tol = Math.max(1e-4, Math.pow(10, -decimals) * 1.5);
+  return Math.abs(value - lastEmitted) > tol;
+}
+
+export function wallSegmentLengthAndAngleDeg(
+  wall: Pick<WallSegment, 'a' | 'b'>,
+): { lengthM: number; angleDeg: number } {
+  const dx = wall.b[0] - wall.a[0];
+  const dy = wall.b[1] - wall.a[1];
+  const lengthM = Math.hypot(dx, dy);
+  const rawDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+  const angleDeg = ((rawDeg % 360) + 360) % 360;
+  return { lengthM, angleDeg };
+}
+
+export function wallEndFromLengthAndAngle(
+  start: Vec2,
+  lengthM: number,
+  angleDeg: number,
+): Vec2 {
+  const rad = (angleDeg * Math.PI) / 180;
+  return [
+    Number((start[0] + lengthM * Math.cos(rad)).toFixed(6)),
+    Number((start[1] + lengthM * Math.sin(rad)).toFixed(6)),
+  ];
+}
+
+export function updateWallEndpoint(
+  walls: WallSegment[],
+  wallId: string,
+  end: 'a' | 'b',
+  nextPt: Vec2,
+  moveConnected = true,
+  connectToleranceM = 0.002,
+): WallSegment[] {
+  const target = walls.find((w) => w.id === wallId);
+  if (!target) return walls;
+
+  const rounded: Vec2 = [Number(nextPt[0].toFixed(6)), Number(nextPt[1].toFixed(6))];
+  const other = end === 'a' ? target.b : target.a;
+  if (Math.hypot(rounded[0] - other[0], rounded[1] - other[1]) < 0.05) {
+    return walls;
+  }
+
+  const oldPt = target[end];
+  return walls.map((w) => {
+    if (w.id === wallId) {
+      return end === 'a' ? { ...w, a: rounded } : { ...w, b: rounded };
+    }
+    if (!moveConnected) return w;
+
+    let next = w;
+    if (Math.hypot(w.a[0] - oldPt[0], w.a[1] - oldPt[1]) <= connectToleranceM) {
+      if (Math.hypot(w.b[0] - rounded[0], w.b[1] - rounded[1]) >= 0.05) {
+        next = { ...next, a: rounded };
+      }
+    }
+    if (Math.hypot(w.b[0] - oldPt[0], w.b[1] - oldPt[1]) <= connectToleranceM) {
+      if (Math.hypot(rounded[0] - next.a[0], rounded[1] - next.a[1]) >= 0.05) {
+        next = { ...next, b: rounded };
+      }
+    }
+    return next;
+  });
+}
+
+export function duplicateLightFixture(
+  source: LightFixture,
+  existingLights: LightFixture[],
+  newId: string,
+  offsetStep = 1,
+): LightFixture {
+  const base = source.name.replace(/\s+\(Copy(?:\s+\d+)?\)$/, '');
+  const usedNames = new Set(existingLights.map((l) => l.name));
+  let name = `${base} (Copy)`;
+  let idx = 2;
+  while (usedNames.has(name)) {
+    name = `${base} (Copy ${idx})`;
+    idx += 1;
+  }
+
+  return {
+    ...source,
+    id: newId,
+    name,
+    center: [
+      Number((source.center[0] + 0.3 * offsetStep).toFixed(3)),
+      Number(source.center[1].toFixed(3)),
+      Number(source.center[2].toFixed(3)),
+    ],
+    ...(source.size ? { size: [source.size[0], source.size[1], source.size[2]] as Vec3 } : {}),
+  };
 }

@@ -1,7 +1,9 @@
 name: SmartLytze
-version: "0.2.0"
+version: "0.2.1"
 slug: smartlytze
 description: Clap-and-point gesture lighting control across multi-room floorplans
+url: https://github.com/sladewasinger/SmartLytze
+image: ghcr.io/sladewasinger/smartlytze-{arch}
 arch:
   - aarch64
   - amd64

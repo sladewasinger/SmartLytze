@@ -392,3 +392,66 @@ def test_clap_snr_and_extend_window_and_floor_bounds():
     )
     assert method == "floor_anchor"
     assert 6.3 <= room_lms[0][0] <= 7.7
+
+
+def test_pose_estimator_empty_dir_status(tmp_path):
+    from pose import PoseEstimator
+
+    pe = PoseEstimator(str(tmp_path), variant="full")
+    st = pe.status()
+    assert st["modelVariant"] == "full"
+    assert st["loaded"] is False
+    assert st["modelPresent"] is False
+    assert st["downloading"] is False
+    assert st["error"] is None
+    assert pe.ensure_loaded(allow_download=False) is False
+
+
+def test_pose_estimator_preserves_model_on_shared_lib_oserror(tmp_path, monkeypatch):
+    from pose import PoseEstimator
+
+    model_file = tmp_path / "pose_landmarker_lite.task"
+    model_file.write_bytes(b"valid-model-placeholder")
+
+    pe = PoseEstimator(str(tmp_path), variant="lite")
+
+    def _fail_missing_egl(video_mode: bool = False):
+        raise OSError("libEGL.so.1: cannot open shared object file: No such file or directory")
+
+    monkeypatch.setattr(pe, "_create_landmarker", _fail_missing_egl)
+    assert pe.ensure_loaded(allow_download=True) is False
+    st = pe.status()
+    assert st["loaded"] is False
+    assert "libEGL.so.1" in (st["error"] or "")
+    assert model_file.exists()
+
+
+def test_pose_unavailable_message_variants():
+    from api import _pose_unavailable_message
+
+    assert (
+        _pose_unavailable_message({"error": "libEGL.so.1 missing", "modelVariant": "full"})
+        == "POSE ERROR: libEGL.so.1 missing"
+    )
+    assert (
+        _pose_unavailable_message({"error": None, "downloading": True, "modelVariant": "full"})
+        == "POSE: DOWNLOADING FULL MODEL..."
+    )
+    assert (
+        _pose_unavailable_message(
+            {"error": None, "downloading": False, "loaded": False, "modelPresent": False, "modelVariant": "lite"}
+        )
+        == "POSE: MODEL NOT DOWNLOADED (lite)"
+    )
+    assert (
+        _pose_unavailable_message(
+            {"error": None, "downloading": False, "loaded": False, "modelPresent": True, "modelVariant": "heavy"}
+        )
+        == "POSE: LOADING HEAVY MODEL..."
+    )
+    assert (
+        _pose_unavailable_message(
+            {"error": None, "downloading": False, "loaded": True, "modelPresent": True, "modelVariant": "full"}
+        )
+        == "POSE: READY (no person detected)"
+    )

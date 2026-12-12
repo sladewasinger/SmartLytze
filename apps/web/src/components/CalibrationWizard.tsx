@@ -822,10 +822,10 @@ export function CalibrationWizard({
             <NumberInput
               min={5}
               max={1000}
-              decimals={2}
-              value={Number((boardSpec.squareLengthM * 1000).toFixed(2))}
+              decimals={3}
+              value={Number((boardSpec.squareLengthM * 1000).toFixed(3))}
               onChange={(sqMm) => {
-                const mkMm = Number((sqMm * 0.75).toFixed(2));
+                const mkMm = Number((sqMm * 0.75).toFixed(3));
                 onChangeBoardSpec({
                   ...boardSpec,
                   squareLengthM: Number((sqMm / 1000).toFixed(6)),
@@ -838,9 +838,9 @@ export function CalibrationWizard({
             Inner Marker Width (mm)
             <NumberInput
               min={3}
-              max={Math.max(4, Number((boardSpec.squareLengthM * 1000 - 1).toFixed(2)))}
-              decimals={2}
-              value={Number((boardSpec.markerLengthM * 1000).toFixed(2))}
+              max={Math.max(4, Number((boardSpec.squareLengthM * 1000 - 1).toFixed(3)))}
+              decimals={3}
+              value={Number((boardSpec.markerLengthM * 1000).toFixed(3))}
               onChange={(mkMm) => {
                 const maxMk = boardSpec.squareLengthM * 1000 - 0.5;
                 if (mkMm >= maxMk) return;
