@@ -20,32 +20,43 @@ import {
   PenLine,
   Pencil,
   Plus,
+  RotateCcw,
+  RotateCw,
   Ruler,
   Scissors,
   Square,
   Trash2,
+  Undo2,
 } from 'lucide-react';
 import {
   METERS_PER_FOOT,
   clipRayToOpaqueWalls,
+  computeAdaptiveBlueprintGrid,
   computeFloorBounds,
+  computeWallFootprintPolygon,
   computeWallSegmentBasis,
   detectEnclosedRooms,
   feetToMeters,
   findRoomForPoint,
   formatArea,
   formatDistance,
+  formatScaleBarDistance,
+  formatWallThickness,
   metersToFeet,
   polygonAreaAndCentroid,
+  resolveWallThicknessM,
+  snapBlueprintPoint,
   type CalibrationProfile,
   type FloorConfig,
   type LightFixture,
+  type SnapGuide,
   type Vec2,
   type WallSegment,
   type WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
 import { apiUrl } from '../api';
 import { NumberInput } from './NumberInput';
+import { ToggleSwitch } from './ToggleSwitch';
 
 type BlueprintTool =
   | 'select'
@@ -65,28 +76,37 @@ interface Props {
   selectedCameraId: string | null;
   calibrationMode?: boolean;
   calibrationWallRef?: WallSegmentCalibrationRef | null;
+  landmarkPickMode?: boolean;
+  calibrationLandmarks?: Array<{ id: string; label: string; point3d: [number, number, number] }>;
   telemetry: {
     roomSpaceLandmarks: Array<[number, number, number]> | null;
     pointingRay: { origin: [number, number, number]; direction: [number, number, number] } | null;
     selectedEntityId: string | null;
     sessionToggledEntities?: string[];
   } | null;
-  onUpdateFloor: (updater: (prev: FloorConfig) => FloorConfig) => void;
+  onUpdateFloor: (updater: (prev: FloorConfig) => FloorConfig, options?: { recordHistory?: boolean }) => void;
+  onBeginDragHistory?: () => void;
+  canUndo?: boolean;
+  onUndo?: () => void;
+  onRotateFloor?: (direction: 'cw' | 'ccw') => void;
+  rotatingFloor?: boolean;
+  gridVisible?: boolean;
+  onChangeGridVisible?: (visible: boolean) => void;
+  gridStepM?: number | null;
+  onChangeGridStepM?: (stepM: number | null) => void;
   onSelectWall: (wallId: string | null) => void;
   onSelectRoom: (roomId: string | null) => void;
   onSelectLight: (lightId: string | null) => void;
   onSelectCamera?: (cameraId: string) => void;
   onChangeCalibrationWallRef?: (ref: WallSegmentCalibrationRef) => void;
+  onPickLandmark2d?: (pt: { x: number; y: number; label: string; defaultHeightM: number }) => void;
+  onCancelLandmarkPick?: () => void;
   onAddLightAt: (x: number, y: number, z: number) => void;
   onEditSelectedWall?: () => void;
 }
 
 function makeWallId(prefix = 'w'): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-}
-
-function snapValue(val: number, step: number): number {
-  return Math.round(val / step) * step;
 }
 
 function projectPointToSegment(
@@ -103,6 +123,9 @@ function projectPointToSegment(
   return { t, dist: Math.hypot(pt[0] - proj[0], pt[1] - proj[1]), proj };
 }
 
+const MIN_PX_PER_M = 4;
+const MAX_PX_PER_M = 1_000_000;
+
 export function FloorplanBlueprint2D({
   floor,
   calibrations,
@@ -112,13 +135,26 @@ export function FloorplanBlueprint2D({
   selectedCameraId,
   calibrationMode = false,
   calibrationWallRef,
+  landmarkPickMode = false,
+  calibrationLandmarks = [],
   telemetry,
   onUpdateFloor,
+  onBeginDragHistory,
+  canUndo = false,
+  onUndo,
+  onRotateFloor,
+  rotatingFloor = false,
+  gridVisible = true,
+  onChangeGridVisible,
+  gridStepM = null,
+  onChangeGridStepM,
   onSelectWall,
   onSelectRoom,
   onSelectLight,
   onSelectCamera,
   onChangeCalibrationWallRef,
+  onPickLandmark2d,
+  onCancelLandmarkPick,
   onAddLightAt,
   onEditSelectedWall,
 }: Props) {
@@ -126,12 +162,20 @@ export function FloorplanBlueprint2D({
   const [size, setSize] = useState({ w: 800, h: 600 });
   const [pxPerM, setPxPerM] = useState(70);
   const [pan, setPan] = useState({ x: 140, y: 440 });
+  const viewRef = useRef({ pxPerM: 70, pan: { x: 140, y: 440 } });
+  viewRef.current = { pxPerM, pan };
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
   const [tool, setTool] = useState<BlueprintTool>('select');
 
   // Drawing / editing states
   const [drawStart, setDrawStart] = useState<Vec2 | null>(null);
   const [cursorWorld, setCursorWorld] = useState<Vec2 | null>(null);
-  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [gridSnapEnabled, setGridSnapEnabled] = useState(true);
+  const [orthoSnapEnabled, setOrthoSnapEnabled] = useState(true);
+  const [activeSnapGuides, setActiveSnapGuides] = useState<SnapGuide[]>([]);
+  const [activeSnapAngleLabel, setActiveSnapAngleLabel] = useState<string | null>(null);
+  const [customGridMode, setCustomGridMode] = useState(false);
   const [stampSizeM, setStampSizeM] = useState<{ w: number; d: number }>({ w: 4.0, d: 3.5 });
   const [openingWidthM, setOpeningWidthM] = useState(1.2);
   const [keepDividerOnOpening, setKeepDividerOnOpening] = useState(true);
@@ -139,10 +183,18 @@ export function FloorplanBlueprint2D({
   // Drag states
   const [dragState, setDragState] = useState<
     | { kind: 'pan'; startX: number; startY: number; origPan: { x: number; y: number } }
-    | { kind: 'light'; lightId: string }
-    | { kind: 'vertex'; endpoints: Array<{ wallId: string; end: 'a' | 'b' }> }
+    | { kind: 'light'; lightId: string; historyRecorded?: boolean }
+    | { kind: 'vertex'; endpoints: Array<{ wallId: string; end: 'a' | 'b' }>; historyRecorded?: boolean }
     | null
   >(null);
+
+  const lastWallCountRef = useRef(floor.walls.length);
+  useEffect(() => {
+    if (floor.walls.length < lastWallCountRef.current) {
+      setDrawStart(null);
+    }
+    lastWallCountRef.current = floor.walls.length;
+  }, [floor.walls.length]);
 
   // Backdrop trace & 2-point scale states
   const [showBackdropPanel, setShowBackdropPanel] = useState(false);
@@ -210,55 +262,74 @@ export function FloorplanBlueprint2D({
     [pan.x, pan.y, pxPerM],
   );
 
+  const zoomAt = useCallback((sx: number, sy: number, factor: number, panDx = 0, panDy = 0) => {
+    const cur = viewRef.current;
+    const nextPx = Math.max(MIN_PX_PER_M, Math.min(MAX_PX_PER_M, cur.pxPerM * factor));
+    const ratio = nextPx / cur.pxPerM;
+    const nextPan = {
+      x: sx - (sx - cur.pan.x) * ratio + panDx,
+      y: sy - (sy - cur.pan.y) * ratio + panDy,
+    };
+    viewRef.current = { pxPerM: nextPx, pan: nextPan };
+    setPxPerM(nextPx);
+    setPan(nextPan);
+  }, []);
+
+  const adaptiveGrid = useMemo(
+    () => computeAdaptiveBlueprintGrid(pxPerM, floor.units),
+    [pxPerM, floor.units],
+  );
+
+  const effectiveSnapStepM = useMemo(() => {
+    if (gridStepM !== null && gridStepM > 0) return gridStepM;
+    const baseStep = floor.units === 'ft' ? METERS_PER_FOOT * 0.5 : 0.1;
+    return Math.min(baseStep, adaptiveGrid.stepM);
+  }, [adaptiveGrid.stepM, floor.units, gridStepM]);
+
+  const resolveSnap = useCallback(
+    (
+      raw: Vec2,
+      options?: {
+        anchor?: Vec2 | null;
+        excludeEndpoints?: ReadonlyArray<{ wallId: string; end: 'a' | 'b' }>;
+      },
+    ) =>
+      snapBlueprintPoint({
+        raw,
+        walls: floor.walls,
+        pxPerM,
+        gridSnap: gridSnapEnabled,
+        orthoSnap: orthoSnapEnabled,
+        gridStepM: effectiveSnapStepM,
+        anchor: options?.anchor ?? null,
+        excludeEndpoints: options?.excludeEndpoints,
+        rawDecimals: adaptiveGrid.tickDecimals >= 4 ? 4 : 3,
+      }),
+    [
+      adaptiveGrid.tickDecimals,
+      effectiveSnapStepM,
+      floor.walls,
+      gridSnapEnabled,
+      orthoSnapEnabled,
+      pxPerM,
+    ],
+  );
+
   const snapPoint = useCallback(
-    (raw: Vec2, anchor?: Vec2 | null): Vec2 => {
-      if (!snapEnabled) return [Number(raw[0].toFixed(3)), Number(raw[1].toFixed(3))];
-
-      // 1. Snap to any existing wall endpoint within 0.22m
-      const endpointSnapDist = Math.min(0.24, 16 / pxPerM);
-      let bestEndpoint: Vec2 | null = null;
-      let bestDist = endpointSnapDist;
-      for (const w of floor.walls) {
-        for (const pt of [w.a, w.b]) {
-          const d = Math.hypot(pt[0] - raw[0], pt[1] - raw[1]);
-          if (d < bestDist) {
-            bestDist = d;
-            bestEndpoint = [pt[0], pt[1]];
-          }
-        }
-      }
-      if (bestEndpoint) return bestEndpoint;
-
-      // 2. Angle snap (0/45/90 deg) from anchor if drawing
-      let cand: Vec2 = [...raw];
-      if (anchor) {
-        const dx = raw[0] - anchor[0];
-        const dy = raw[1] - anchor[1];
-        const len = Math.hypot(dx, dy);
-        if (len > 0.05) {
-          const angle = Math.atan2(dy, dx);
-          const step45 = Math.PI / 4;
-          const nearest = Math.round(angle / step45) * step45;
-          if (Math.abs(angle - nearest) < (8 * Math.PI) / 180) {
-            cand = [anchor[0] + len * Math.cos(nearest), anchor[1] + len * Math.sin(nearest)];
-          }
-        }
-      }
-
-      // 3. Grid snap: 0.1m in metric, 0.5ft (0.1524m) in imperial
-      const step = floor.units === 'ft' ? METERS_PER_FOOT * 0.5 : 0.1;
-      return [Number(snapValue(cand[0], step).toFixed(4)), Number(snapValue(cand[1], step).toFixed(4))];
-    },
-    [floor.units, floor.walls, pxPerM, snapEnabled],
+    (raw: Vec2, anchor?: Vec2 | null): Vec2 => resolveSnap(raw, { anchor }).point,
+    [resolveSnap],
   );
 
   const commitWalls = useCallback(
-    (nextWalls: WallSegment[]) => {
-      onUpdateFloor((prev) => ({
-        ...prev,
-        walls: nextWalls,
-        rooms: detectEnclosedRooms(nextWalls, prev.rooms),
-      }));
+    (nextWalls: WallSegment[], recordHistory = true) => {
+      onUpdateFloor(
+        (prev) => ({
+          ...prev,
+          walls: nextWalls,
+          rooms: detectEnclosedRooms(nextWalls, prev.rooms),
+        }),
+        { recordHistory },
+      );
     },
     [onUpdateFloor],
   );
@@ -271,7 +342,13 @@ export function FloorplanBlueprint2D({
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
 
       if (e.key === 'Escape') {
+        if (landmarkPickMode && onCancelLandmarkPick) {
+          onCancelLandmarkPick();
+          return;
+        }
         setDrawStart(null);
+        setActiveSnapGuides([]);
+        setActiveSnapAngleLabel(null);
         if (tool !== 'select') setTool('select');
         else {
           onSelectWall(null);
@@ -313,12 +390,16 @@ export function FloorplanBlueprint2D({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    canUndo,
     commitWalls,
     floor.lights,
     floor.walls,
+    landmarkPickMode,
+    onCancelLandmarkPick,
     onSelectLight,
     onSelectRoom,
     onSelectWall,
+    onUndo,
     onUpdateFloor,
     selectedLightId,
     selectedWallId,
@@ -360,6 +441,7 @@ export function FloorplanBlueprint2D({
         kind: 'divider',
         blocking: 'pass_through',
         heightM: wall.heightM,
+        thicknessM: null,
       });
     }
     if (Math.hypot(wall.b[0] - p1[0], wall.b[1] - p1[1]) >= 0.08) {
@@ -375,6 +457,21 @@ export function FloorplanBlueprint2D({
     const local = getLocalSvgPoint(e);
     if (!local) return;
     const [sx, sy] = local;
+    activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+    if (activePointersRef.current.size === 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      pinchRef.current = {
+        dist: Math.max(dist, 1),
+        midX: (pts[0].x + pts[1].x) / 2,
+        midY: (pts[0].y + pts[1].y) / 2,
+      };
+      setDragState(null);
+      return;
+    }
+    if (activePointersRef.current.size > 2) return;
+
     const worldRaw = svgToWorld(sx, sy);
 
     // Right-click ends wall drawing chain
@@ -389,6 +486,60 @@ export function FloorplanBlueprint2D({
       e.preventDefault();
       setDragState({ kind: 'pan', startX: e.clientX, startY: e.clientY, origPan: { ...pan } });
       (e.currentTarget as Element).setPointerCapture(e.pointerId);
+      return;
+    }
+
+    if (landmarkPickMode && onPickLandmark2d) {
+      const endTolM = 14 / pxPerM;
+      for (const w of floor.walls) {
+        if (w.kind !== 'wall') continue;
+        for (const end of ['a', 'b'] as const) {
+          const cornerPt = w[end];
+          if (Math.hypot(cornerPt[0] - worldRaw[0], cornerPt[1] - worldRaw[1]) <= endTolM) {
+            onPickLandmark2d({
+              x: Number(cornerPt[0].toFixed(3)),
+              y: Number(cornerPt[1].toFixed(3)),
+              label: 'Wall Corner',
+              defaultHeightM: w.heightM ?? floor.defaultCeilingHeightM,
+            });
+            return;
+          }
+        }
+      }
+
+      const baseSegTolM = 14 / pxPerM;
+      let bestWall: WallSegment | null = null;
+      let bestProj: Vec2 | null = null;
+      let bestD = Infinity;
+      for (const w of floor.walls) {
+        if (w.kind !== 'wall') continue;
+        const halfT = resolveWallThicknessM(w, floor.defaultWallThicknessM) * 0.5;
+        const segTolM = Math.max(baseSegTolM, halfT + 4 / pxPerM);
+        const proj = projectPointToSegment(worldRaw, w.a, w.b);
+        if (proj.dist <= segTolM && proj.dist < bestD) {
+          bestD = proj.dist;
+          bestWall = w;
+          bestProj = proj.proj;
+        }
+      }
+      if (bestWall && bestProj) {
+        onPickLandmark2d({
+          x: Number(bestProj[0].toFixed(3)),
+          y: Number(bestProj[1].toFixed(3)),
+          label: 'Wall Point',
+          defaultHeightM: bestWall.heightM ?? floor.defaultCeilingHeightM,
+        });
+        return;
+      }
+
+      const snapped = snapPoint(worldRaw);
+      const room = findRoomForPoint(snapped, floor.rooms);
+      onPickLandmark2d({
+        x: Number(snapped[0].toFixed(3)),
+        y: Number(snapped[1].toFixed(3)),
+        label: room ? `${room.name} Point` : 'Room Point',
+        defaultHeightM: room?.ceilingHeightM ?? floor.defaultCeilingHeightM,
+      });
       return;
     }
 
@@ -429,11 +580,17 @@ export function FloorplanBlueprint2D({
             a: drawStart,
             b: snapped,
             kind: tool === 'draw_divider' ? 'divider' : 'wall',
-            blocking: 'pass_through',
+            blocking: tool === 'draw_divider' ? 'pass_through' : 'opaque',
             heightM: null,
           };
           commitWalls([...floor.walls, seg]);
-          setDrawStart(snapped);
+          setDrawStart(null);
+          setActiveSnapGuides([]);
+          setActiveSnapAngleLabel(null);
+          setTool('select');
+          onSelectWall(seg.id);
+          onSelectLight(null);
+          onSelectRoom(null);
         }
       }
       return;
@@ -446,10 +603,10 @@ export function FloorplanBlueprint2D({
       const x1 = Number((x0 + stampSizeM.w).toFixed(3));
       const y1 = Number((y0 + stampSizeM.d).toFixed(3));
       const rectWalls: WallSegment[] = [
-        { id: makeWallId('w'), a: [x0, y0], b: [x1, y0], kind: 'wall', blocking: 'pass_through', heightM: null },
-        { id: makeWallId('w'), a: [x1, y0], b: [x1, y1], kind: 'wall', blocking: 'pass_through', heightM: null },
-        { id: makeWallId('w'), a: [x1, y1], b: [x0, y1], kind: 'wall', blocking: 'pass_through', heightM: null },
-        { id: makeWallId('w'), a: [x0, y1], b: [x0, y0], kind: 'wall', blocking: 'pass_through', heightM: null },
+        { id: makeWallId('w'), a: [x0, y0], b: [x1, y0], kind: 'wall', blocking: 'opaque', heightM: null },
+        { id: makeWallId('w'), a: [x1, y0], b: [x1, y1], kind: 'wall', blocking: 'opaque', heightM: null },
+        { id: makeWallId('w'), a: [x1, y1], b: [x0, y1], kind: 'wall', blocking: 'opaque', heightM: null },
+        { id: makeWallId('w'), a: [x0, y1], b: [x0, y0], kind: 'wall', blocking: 'opaque', heightM: null },
       ];
       commitWalls([...floor.walls, ...rectWalls]);
       setTool('select');
@@ -457,14 +614,16 @@ export function FloorplanBlueprint2D({
     }
 
     if (tool === 'punch_opening') {
-      const hitTolM = Math.max(0.18, 14 / pxPerM);
+      const baseTolM = 14 / pxPerM;
       let bestWall: WallSegment | null = null;
       let bestT = 0.5;
-      let bestD = hitTolM;
+      let bestD = Infinity;
       for (const w of floor.walls) {
         if (w.kind !== 'wall') continue;
+        const halfT = resolveWallThicknessM(w, floor.defaultWallThicknessM) * 0.5;
+        const hitTolM = Math.max(baseTolM, halfT + 4 / pxPerM);
         const proj = projectPointToSegment(worldRaw, w.a, w.b);
-        if (proj.dist < bestD) {
+        if (proj.dist < hitTolM && proj.dist < bestD) {
           bestD = proj.dist;
           bestWall = w;
           bestT = proj.t;
@@ -486,14 +645,25 @@ export function FloorplanBlueprint2D({
     }
 
     // Select tool hit testing:
-    // 1. Lights
-    const lightHitM = Math.max(0.25, 16 / pxPerM);
+    // 1. Lights (screen-pixel consistent across all zoom levels)
+    const lightHitScreenM = 20 / pxPerM;
     for (const light of floor.lights) {
-      if (Math.hypot(light.center[0] - worldRaw[0], light.center[1] - worldRaw[1]) <= lightHitM) {
+      let hit = false;
+      if (light.shape === 'box') {
+        const sz = light.size ?? [0.4, 0.4, 0.2];
+        const pad = 8 / pxPerM;
+        hit =
+          Math.abs(light.center[0] - worldRaw[0]) <= sz[0] * 0.5 + pad &&
+          Math.abs(light.center[1] - worldRaw[1]) <= sz[1] * 0.5 + pad;
+      } else {
+        const visualRadiusM = Math.max(20, Math.min(28, (light.radius ?? 0.22) * pxPerM + 6)) / pxPerM;
+        hit = Math.hypot(light.center[0] - worldRaw[0], light.center[1] - worldRaw[1]) <= Math.max(lightHitScreenM, visualRadiusM);
+      }
+      if (hit) {
         onSelectLight(light.id);
         onSelectWall(null);
         onSelectRoom(null);
-        setDragState({ kind: 'light', lightId: light.id });
+        setDragState({ kind: 'light', lightId: light.id, historyRecorded: false });
         (e.currentTarget as Element).setPointerCapture(e.pointerId);
         return;
       }
@@ -503,7 +673,7 @@ export function FloorplanBlueprint2D({
     if (selectedWallId) {
       const selWall = floor.walls.find((w) => w.id === selectedWallId);
       if (selWall) {
-        const vHitM = Math.max(0.18, 13 / pxPerM);
+        const vHitM = 14 / pxPerM;
         for (const end of ['a', 'b'] as const) {
           const pt = selWall[end];
           if (Math.hypot(pt[0] - worldRaw[0], pt[1] - worldRaw[1]) <= vHitM) {
@@ -520,7 +690,7 @@ export function FloorplanBlueprint2D({
                 }
               }
             }
-            setDragState({ kind: 'vertex', endpoints });
+            setDragState({ kind: 'vertex', endpoints, historyRecorded: false });
             (e.currentTarget as Element).setPointerCapture(e.pointerId);
             return;
           }
@@ -528,14 +698,16 @@ export function FloorplanBlueprint2D({
       }
     }
 
-    // 3. Wall segment hit test
-    const wallHitM = Math.max(0.16, 12 / pxPerM);
+    // 3. Wall segment hit test (respects wall thickness)
+    const baseWallHitM = 12 / pxPerM;
     let hitWall: WallSegment | null = null;
-    let bestWallD = wallHitM;
+    let bestWallD = Infinity;
     for (const w of floor.walls) {
       if (calibrationMode && w.kind !== 'wall') continue;
+      const halfT = resolveWallThicknessM(w, floor.defaultWallThicknessM) * 0.5;
+      const wallHitM = Math.max(baseWallHitM, halfT + 4 / pxPerM);
       const proj = projectPointToSegment(worldRaw, w.a, w.b);
-      if (proj.dist < bestWallD) {
+      if (proj.dist < wallHitM && proj.dist < bestWallD) {
         bestWallD = proj.dist;
         hitWall = w;
       }
@@ -558,10 +730,11 @@ export function FloorplanBlueprint2D({
     }
 
     // 4. Camera icon hit test
+    const camHitM = 14 / pxPerM;
     for (const cal of calibrations) {
       if (!cal.extrinsics) continue;
       const [cx, cy] = cal.extrinsics.cameraPositionRoom;
-      if (Math.hypot(cx - worldRaw[0], cy - worldRaw[1]) <= 0.35 && onSelectCamera) {
+      if (Math.hypot(cx - worldRaw[0], cy - worldRaw[1]) <= camHitM && onSelectCamera) {
         onSelectCamera(cal.cameraId);
         return;
       }
@@ -587,8 +760,40 @@ export function FloorplanBlueprint2D({
   const handleSvgPointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
     const local = getLocalSvgPoint(e);
     if (!local) return;
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: local[0], y: local[1] });
+    }
+    if (activePointersRef.current.size === 2 && pinchRef.current) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      if (pinchRef.current.dist > 5 && dist > 5) {
+        zoomAt(
+          pinchRef.current.midX,
+          pinchRef.current.midY,
+          dist / pinchRef.current.dist,
+          midX - pinchRef.current.midX,
+          midY - pinchRef.current.midY,
+        );
+      }
+      pinchRef.current = { dist: Math.max(dist, 1), midX, midY };
+      return;
+    }
+
     const worldRaw = svgToWorld(local[0], local[1]);
-    setCursorWorld(snapPoint(worldRaw, drawStart));
+    if (tool === 'draw_wall' || tool === 'draw_divider') {
+      const snapRes = resolveSnap(worldRaw, { anchor: drawStart });
+      setCursorWorld(snapRes.point);
+      setActiveSnapGuides(snapRes.guides);
+      setActiveSnapAngleLabel(snapRes.snappedAngleLabel);
+    } else {
+      setCursorWorld(snapPoint(worldRaw));
+      if (dragState?.kind !== 'vertex') {
+        setActiveSnapGuides([]);
+        setActiveSnapAngleLabel(null);
+      }
+    }
 
     if (!dragState) return;
     if (dragState.kind === 'pan') {
@@ -597,36 +802,78 @@ export function FloorplanBlueprint2D({
         y: dragState.origPan.y + (e.clientY - dragState.startY),
       });
     } else if (dragState.kind === 'light') {
+      if (!dragState.historyRecorded) {
+        onBeginDragHistory?.();
+        setDragState((prev) =>
+          prev && prev.kind === 'light' ? { ...prev, historyRecorded: true } : prev,
+        );
+      }
       const snapped = snapPoint(worldRaw);
-      onUpdateFloor((prev) => ({
-        ...prev,
-        lights: prev.lights.map((l) =>
-          l.id === dragState.lightId
-            ? { ...l, center: [Number(snapped[0].toFixed(3)), Number(snapped[1].toFixed(3)), l.center[2]] }
-            : l,
-        ),
-      }));
+      const dec = adaptiveGrid.stepM < 0.001 ? 4 : 3;
+      onUpdateFloor(
+        (prev) => ({
+          ...prev,
+          lights: prev.lights.map((l) =>
+            l.id === dragState.lightId
+              ? { ...l, center: [Number(snapped[0].toFixed(dec)), Number(snapped[1].toFixed(dec)), l.center[2]] }
+              : l,
+          ),
+        }),
+        { recordHistory: false },
+      );
     } else if (dragState.kind === 'vertex') {
-      const snapped = snapPoint(worldRaw);
-      onUpdateFloor((prev) => {
-        const nextWalls = prev.walls.map((w) => {
-          let next = w;
-          for (const ep of dragState.endpoints) {
-            if (ep.wallId === w.id) {
-              next = ep.end === 'a' ? { ...next, a: snapped } : { ...next, b: snapped };
-            }
-          }
-          return next;
-        });
-        return { ...prev, walls: nextWalls };
+      if (!dragState.historyRecorded) {
+        onBeginDragHistory?.();
+        setDragState((prev) =>
+          prev && prev.kind === 'vertex' ? { ...prev, historyRecorded: true } : prev,
+        );
+      }
+      const firstEp = dragState.endpoints[0];
+      const anchorWall = firstEp ? floor.walls.find((w) => w.id === firstEp.wallId) : null;
+      const vertexAnchor = anchorWall
+        ? firstEp.end === 'a'
+          ? anchorWall.b
+          : anchorWall.a
+        : null;
+      const snapRes = resolveSnap(worldRaw, {
+        anchor: vertexAnchor,
+        excludeEndpoints: dragState.endpoints,
       });
+      const snapped = snapRes.point;
+      setActiveSnapGuides(snapRes.guides);
+      setActiveSnapAngleLabel(snapRes.snappedAngleLabel);
+      onUpdateFloor(
+        (prev) => {
+          const nextWalls = prev.walls.map((w) => {
+            let next = w;
+            for (const ep of dragState.endpoints) {
+              if (ep.wallId === w.id) {
+                next = ep.end === 'a' ? { ...next, a: snapped } : { ...next, b: snapped };
+              }
+            }
+            return next;
+          });
+          return { ...prev, walls: nextWalls };
+        },
+        { recordHistory: false },
+      );
     }
   };
 
-  const handleSvgPointerUp = () => {
+  const handleSvgPointerUp = (e?: ReactPointerEvent<SVGSVGElement>) => {
+    if (e) {
+      activePointersRef.current.delete(e.pointerId);
+    } else {
+      activePointersRef.current.clear();
+    }
+    if (activePointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
     if (dragState?.kind === 'vertex') {
       // Re-run room auto-detection once vertex drag finishes
-      commitWalls(floor.walls);
+      commitWalls(floor.walls, false);
+      setActiveSnapGuides([]);
+      setActiveSnapAngleLabel(null);
     }
     setDragState(null);
   };
@@ -637,14 +884,8 @@ export function FloorplanBlueprint2D({
     const rect = svg.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    const nextPx = Math.max(20, Math.min(260, pxPerM * factor));
-    const ratio = nextPx / pxPerM;
-    setPxPerM(nextPx);
-    setPan({
-      x: sx - (sx - pan.x) * ratio,
-      y: sy - (sy - pan.y) * ratio,
-    });
+    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+    zoomAt(sx, sy, factor);
   };
 
   const handleUploadBackdrop = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -686,41 +927,118 @@ export function FloorplanBlueprint2D({
     }
   };
 
-  // Grid lines
-  const gridLines = useMemo(() => {
-    const step = floor.units === 'ft' ? METERS_PER_FOOT : 0.5;
-    const majorEvery = floor.units === 'ft' ? 5 : 2;
+  const floorBounds = useMemo(
+    () =>
+      computeFloorBounds(
+        floor.walls,
+        floor.rooms,
+        floor.lights,
+        floor.defaultCeilingHeightM,
+      ),
+    [floor.walls, floor.rooms, floor.lights, floor.defaultCeilingHeightM],
+  );
+
+  // Grid lines & coordinate ticks (adaptive or user-specified fixed size)
+  const { lines: gridLines, xTicks, yTicks } = useMemo(() => {
+    if (!gridVisible) {
+      return { lines: [], xTicks: [], yTicks: [] };
+    }
     const minWorld = svgToWorld(0, size.h);
     const maxWorld = svgToWorld(size.w, 0);
+
+    let baseStep = adaptiveGrid.stepM;
+    let majorEvery = adaptiveGrid.majorEvery;
+    let tickDecimals = adaptiveGrid.tickDecimals;
+
+    if (gridStepM !== null && gridStepM > 0) {
+      baseStep = gridStepM;
+      const dispStep = floor.units === 'ft' ? metersToFeet(gridStepM) : gridStepM;
+      const approx = (a: number, b: number) => Math.abs(a - b) < 1e-3;
+      majorEvery =
+        approx(dispStep, 0.25) || approx(dispStep, 0.5) || approx(dispStep, 2) ? 4 : 5;
+      tickDecimals =
+        dispStep < 1 ? Math.min(6, Math.max(0, Math.ceil(-Math.log10(dispStep)))) : 0;
+    }
+
+    const rawSpanCount = Math.max(
+      Math.ceil((maxWorld[0] - minWorld[0]) / baseStep),
+      Math.ceil((maxWorld[1] - minWorld[1]) / baseStep),
+    );
+    const stride = rawSpanCount > 160 ? Math.ceil(rawSpanCount / 120) : 1;
+    const step = baseStep * stride;
+
+    const labelEvery = Math.max(1, Math.ceil(64 / (step * majorEvery * pxPerM)));
     const startIdxX = Math.floor(minWorld[0] / step) - 1;
     const endIdxX = Math.ceil(maxWorld[0] / step) + 1;
     const startIdxY = Math.floor(minWorld[1] / step) - 1;
     const endIdxY = Math.ceil(maxWorld[1] / step) + 1;
 
-    const lines: Array<{ x1: number; y1: number; x2: number; y2: number; major: boolean; key: string }> = [];
+    const formatTick = (valM: number) => {
+      const dispVal =
+        floor.units === 'ft'
+          ? Number(metersToFeet(valM).toFixed(tickDecimals))
+          : Number(valM.toFixed(tickDecimals));
+      const normalized = Object.is(dispVal, -0) ? 0 : dispVal;
+      return `${normalized}${floor.units}`;
+    };
+
+    const lines: Array<{
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      major: boolean;
+      axis: 'x' | 'y' | null;
+      key: string;
+    }> = [];
+    const nextXTicks: Array<{ pos: number; label: string; key: string }> = [];
+    const nextYTicks: Array<{ pos: number; label: string; key: string }> = [];
+
     if (endIdxX - startIdxX < 180) {
       for (let i = startIdxX; i <= endIdxX; i++) {
         const wx = i * step;
         const [sx] = worldToSvg([wx, 0]);
-        lines.push({ x1: sx, y1: 0, x2: sx, y2: size.h, major: i % majorEvery === 0, key: `gx-${i}` });
+        lines.push({
+          x1: sx,
+          y1: 0,
+          x2: sx,
+          y2: size.h,
+          major: i % majorEvery === 0,
+          axis: i === 0 ? 'y' : null,
+          key: `gx-${i}`,
+        });
+        if (i % (majorEvery * labelEvery) === 0) {
+          nextXTicks.push({ pos: sx, label: formatTick(wx), key: `xt-${i}` });
+        }
       }
     }
     if (endIdxY - startIdxY < 180) {
       for (let j = startIdxY; j <= endIdxY; j++) {
         const wy = j * step;
         const [, sy] = worldToSvg([0, wy]);
-        lines.push({ x1: 0, y1: sy, x2: size.w, y2: sy, major: j % majorEvery === 0, key: `gy-${j}` });
+        lines.push({
+          x1: 0,
+          y1: sy,
+          x2: size.w,
+          y2: sy,
+          major: j % majorEvery === 0,
+          axis: j === 0 ? 'x' : null,
+          key: `gy-${j}`,
+        });
+        if (j % (majorEvery * labelEvery) === 0) {
+          nextYTicks.push({ pos: sy, label: formatTick(wy), key: `yt-${j}` });
+        }
       }
     }
-    return lines;
-  }, [floor.units, size.h, size.w, svgToWorld, worldToSvg]);
+    return { lines, xTicks: nextXTicks, yTicks: nextYTicks };
+  }, [adaptiveGrid, floor.units, gridStepM, gridVisible, pxPerM, size.h, size.w, svgToWorld, worldToSvg]);
 
   const selectedWall = floor.walls.find((w) => w.id === selectedWallId) ?? null;
   const activeCalWallId = calibrationMode ? (calibrationWallRef?.wallId ?? null) : null;
   const toggledSet = new Set(telemetry?.sessionToggledEntities ?? []);
   const [originX, originY] = worldToSvg([0, 0]);
 
-  const scaleBarMeters = floor.units === 'ft' ? METERS_PER_FOOT * 5 : 1.0;
+  const scaleBarMeters = adaptiveGrid.majorStepM;
   const scaleBarPx = scaleBarMeters * pxPerM;
 
   return (
@@ -734,11 +1052,11 @@ export function FloorplanBlueprint2D({
           width: '100%',
           height: '100%',
           cursor:
-            tool === 'select'
-              ? dragState?.kind === 'pan'
+            landmarkPickMode || tool !== 'select'
+              ? 'crosshair'
+              : dragState?.kind === 'pan'
                 ? 'grabbing'
-                : 'default'
-              : 'crosshair',
+                : 'default',
           userSelect: 'none',
           touchAction: 'none',
         }}
@@ -752,8 +1070,20 @@ export function FloorplanBlueprint2D({
         onPointerCancel={handleSvgPointerUp}
         onWheel={handleWheel}
       >
+        <defs>
+          <pattern
+            id="opaque-wall-hatch"
+            width="8"
+            height="8"
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(45)"
+          >
+            <rect width="8" height="8" fill="#1f2937" />
+            <line x1="0" y1="0" x2="0" y2="8" stroke="#64748b" strokeWidth="2.4" />
+          </pattern>
+        </defs>
         {/* Grid */}
-        <g>
+        <g style={{ pointerEvents: 'none' }}>
           {gridLines.map((ln) => (
             <line
               key={ln.key}
@@ -761,12 +1091,128 @@ export function FloorplanBlueprint2D({
               y1={ln.y1}
               x2={ln.x2}
               y2={ln.y2}
-              stroke={ln.major ? '#1e293b' : '#111827'}
-              strokeWidth={ln.major ? 1.2 : 0.8}
+              stroke={
+                ln.axis === 'y'
+                  ? 'rgba(34, 197, 94, 0.28)'
+                  : ln.axis === 'x'
+                    ? 'rgba(239, 68, 68, 0.28)'
+                    : ln.major
+                      ? '#1e293b'
+                      : '#111827'
+              }
+              strokeWidth={ln.axis ? 1.5 : ln.major ? 1.2 : 0.8}
             />
           ))}
-          <line x1={originX - 10} y1={originY} x2={originX + 10} y2={originY} stroke="#ef4444" strokeWidth={1.5} />
-          <line x1={originX} y1={originY - 10} x2={originX} y2={originY + 10} stroke="#22c55e" strokeWidth={1.5} />
+          {/* Origin Axes (+X red, +Y green) */}
+          <line x1={originX} y1={originY} x2={originX + 44} y2={originY} stroke="#ef4444" strokeWidth={2} />
+          <polygon
+            points={`${originX + 50},${originY} ${originX + 41},${originY - 4} ${originX + 41},${originY + 4}`}
+            fill="#ef4444"
+          />
+          <text
+            x={originX + 54}
+            y={originY + 4}
+            fill="#f87171"
+            fontSize={12}
+            fontWeight={700}
+            style={{ paintOrder: 'stroke', stroke: '#070b12', strokeWidth: 3 }}
+          >
+            +X
+          </text>
+          <line x1={originX} y1={originY} x2={originX} y2={originY - 44} stroke="#22c55e" strokeWidth={2} />
+          <polygon
+            points={`${originX},${originY - 50} ${originX - 4},${originY - 41} ${originX + 4},${originY - 41}`}
+            fill="#22c55e"
+          />
+          <text
+            x={originX}
+            y={originY - 54}
+            textAnchor="middle"
+            fill="#4ade80"
+            fontSize={12}
+            fontWeight={700}
+            style={{ paintOrder: 'stroke', stroke: '#070b12', strokeWidth: 3 }}
+          >
+            +Y
+          </text>
+          <circle cx={originX} cy={originY} r={3.5} fill="#e2e8f0" stroke="#070b12" strokeWidth={1.5} />
+          <text
+            x={originX - 7}
+            y={originY + 14}
+            textAnchor="end"
+            fill="#94a3b8"
+            fontSize={10}
+            fontWeight={600}
+            style={{ paintOrder: 'stroke', stroke: '#070b12', strokeWidth: 3 }}
+          >
+            (0, 0)
+          </text>
+        </g>
+
+        {/* Compass Labels Around Floorplan Bounds */}
+        {(() => {
+          const [nx, ny] = worldToSvg([floorBounds.centerX, floorBounds.maxY]);
+          const [sx, sy] = worldToSvg([floorBounds.centerX, floorBounds.minY]);
+          const [wx, wy] = worldToSvg([floorBounds.minX, floorBounds.centerY]);
+          const [ex, ey] = worldToSvg([floorBounds.maxX, floorBounds.centerY]);
+          const compassStyle = {
+            paintOrder: 'stroke' as const,
+            stroke: '#070b12',
+            strokeWidth: 4,
+            pointerEvents: 'none' as const,
+          };
+          return (
+            <g style={{ pointerEvents: 'none' }}>
+              <text x={nx} y={ny - 38} textAnchor="middle" fill="#94a3b8" fontSize={11} fontWeight={700} style={compassStyle}>
+                NORTH (+Y)
+              </text>
+              <text x={sx} y={sy + 44} textAnchor="middle" fill="#94a3b8" fontSize={11} fontWeight={700} style={compassStyle}>
+                SOUTH (-Y)
+              </text>
+              <text x={wx - 34} y={wy + 4} textAnchor="end" fill="#94a3b8" fontSize={11} fontWeight={700} style={compassStyle}>
+                WEST (-X)
+              </text>
+              <text x={ex + 34} y={ey + 4} textAnchor="start" fill="#94a3b8" fontSize={11} fontWeight={700} style={compassStyle}>
+                EAST (+X)
+              </text>
+            </g>
+          );
+        })()}
+
+        {/* Coordinate Ruler Ticks */}
+        <g style={{ pointerEvents: 'none' }}>
+          {yTicks
+            .filter((t) => t.pos >= 104 && t.pos <= size.h - 56)
+            .map((t) => (
+              <text
+                key={t.key}
+                x={8}
+                y={t.pos - 3}
+                textAnchor="start"
+                fill="#64748b"
+                fontSize={10}
+                className="mono"
+                style={{ paintOrder: 'stroke', stroke: '#070b12', strokeWidth: 3 }}
+              >
+                {t.label}
+              </text>
+            ))}
+          {xTicks
+            .filter((t) => (selectedWall ? t.pos >= 48 && t.pos <= size.w - 48 : t.pos >= 150 && t.pos <= size.w - 150))
+            .map((t) => (
+              <text
+                key={t.key}
+                x={t.pos}
+                y={selectedWall ? size.h - 68 : size.h - 18}
+                textAnchor="middle"
+                fill="#64748b"
+                fontSize={10}
+                className="mono"
+                style={{ paintOrder: 'stroke', stroke: '#070b12', strokeWidth: 3 }}
+              >
+                {t.label}
+              </text>
+            ))}
         </g>
 
         {/* Uploaded Backdrop Reference Image */}
@@ -774,14 +1220,20 @@ export function FloorplanBlueprint2D({
           const wM = floor.backdrop.imageWidthPx * floor.backdrop.metersPerPixel;
           const hM = floor.backdrop.imageHeightPx * floor.backdrop.metersPerPixel;
           const [tlX, tlY] = worldToSvg([floor.backdrop.originM[0], floor.backdrop.originM[1] + hM]);
+          const wPx = wM * pxPerM;
+          const hPx = hM * pxPerM;
+          const deg = floor.backdrop.rotationDeg ?? 0;
+          const cxSvg = tlX + wPx / 2;
+          const cySvg = tlY + hPx / 2;
           return (
             <image
               href={apiUrl(`/api/floors/${encodeURIComponent(floor.floorId)}/backdrop/${encodeURIComponent(floor.backdrop.filename)}`)}
               x={tlX}
               y={tlY}
-              width={wM * pxPerM}
-              height={hM * pxPerM}
+              width={wPx}
+              height={hPx}
               opacity={floor.backdrop.opacity}
+              transform={deg ? `rotate(${deg} ${cxSvg} ${cySvg})` : undefined}
               preserveAspectRatio="none"
             />
           );
@@ -840,17 +1292,28 @@ export function FloorplanBlueprint2D({
             const mx = (ax + bx) / 2;
             const my = (ay + by) / 2;
 
+            const isOpaque = w.kind === 'wall' && w.blocking === 'opaque';
             const strokeColor = isCalWall
               ? '#22c55e'
               : isSel
                 ? '#38bdf8'
                 : w.kind === 'divider'
                   ? '#a855f7'
-                  : w.blocking === 'opaque'
-                    ? '#f59e0b'
-                    : '#64748b';
+                  : isOpaque
+                    ? '#94a3b8'
+                    : '#fde047';
 
-            const strokeWidth = w.kind === 'divider' ? 2 : w.blocking === 'opaque' ? 6 : 4;
+            const strokeWidth = w.kind === 'divider' ? 2 : isOpaque ? 6 : 4;
+
+            const thickM = resolveWallThicknessM(w, floor.defaultWallThicknessM);
+            const thickPx = thickM * pxPerM;
+            const footprint =
+              w.kind === 'wall' && thickM > 0
+                ? computeWallFootprintPolygon(w, floor.defaultWallThicknessM)
+                : null;
+            const footprintStr = footprint
+              ? footprint.map((pt) => worldToSvg(pt).join(',')).join(' ')
+              : null;
 
             let normalArrow: ReactNode = null;
             if (isCalWall && w.kind === 'wall' && lenM >= 0.05) {
@@ -874,25 +1337,158 @@ export function FloorplanBlueprint2D({
 
             return (
               <g key={w.id}>
-                <line
-                  x1={ax}
-                  y1={ay}
-                  x2={bx}
-                  y2={by}
-                  stroke={strokeColor}
-                  strokeWidth={strokeWidth}
-                  strokeDasharray={w.kind === 'divider' ? '6 5' : undefined}
-                  strokeLinecap="round"
-                />
+                {footprintStr ? (
+                  <>
+                    <polygon
+                      points={footprintStr}
+                      fill={
+                        isOpaque
+                          ? 'url(#opaque-wall-hatch)'
+                          : isCalWall
+                            ? '#22c55e'
+                            : isSel
+                              ? '#38bdf8'
+                              : '#fde047'
+                      }
+                      fillOpacity={isOpaque ? 0.92 : isCalWall || isSel ? 0.26 : 0.18}
+                      stroke={strokeColor}
+                      strokeOpacity={isOpaque || isSel || isCalWall ? 1 : 0.72}
+                      strokeWidth={isSel || isCalWall ? 1.8 : 1.2}
+                      strokeLinejoin="miter"
+                    />
+                    {thickPx < 3 && (
+                      <line
+                        x1={ax}
+                        y1={ay}
+                        x2={bx}
+                        y2={by}
+                        stroke={isOpaque && !isSel && !isCalWall ? '#64748b' : strokeColor}
+                        strokeOpacity={w.kind === 'wall' && !isOpaque && !isSel && !isCalWall ? 0.72 : 1}
+                        strokeWidth={isOpaque ? 3 : 2}
+                        strokeLinecap="round"
+                      />
+                    )}
+                    {(isSel || isCalWall || thickPx >= 12) && (
+                      <line
+                        x1={ax}
+                        y1={ay}
+                        x2={bx}
+                        y2={by}
+                        stroke={strokeColor}
+                        strokeOpacity={0.5}
+                        strokeWidth={1}
+                        strokeDasharray="4 4"
+                      />
+                    )}
+                  </>
+                ) : (
+                  <line
+                    x1={ax}
+                    y1={ay}
+                    x2={bx}
+                    y2={by}
+                    stroke={isOpaque && !isSel && !isCalWall ? '#64748b' : strokeColor}
+                    strokeOpacity={w.kind === 'wall' && !isOpaque && !isSel && !isCalWall ? 0.72 : 1}
+                    strokeWidth={strokeWidth}
+                    strokeDasharray={w.kind === 'divider' ? '6 5' : undefined}
+                    strokeLinecap="round"
+                  />
+                )}
                 {normalArrow}
+                {w.kind === 'wall' && lenM >= 0.05 && (() => {
+                  const lenPx = Math.hypot(bx - ax, by - ay);
+                  if (lenPx < 44 && !isSel && !isCalWall) return null;
+                  const txW = (w.b[0] - w.a[0]) / lenM;
+                  const tyW = (w.b[1] - w.a[1]) / lenM;
+                  let nxW = -tyW;
+                  let nyW = txW;
+                  const midXW = (w.a[0] + w.b[0]) / 2;
+                  const midYW = (w.a[1] + w.b[1]) / 2;
+                  if ((midXW - floorBounds.centerX) * nxW + (midYW - floorBounds.centerY) * nyW < 0) {
+                    nxW = -nxW;
+                    nyW = -nyW;
+                  }
+                  const nsx = nxW;
+                  const nsy = -nyW;
+                  const tsx = (bx - ax) / Math.max(lenPx, 1e-6);
+                  const tsy = (by - ay) / Math.max(lenPx, 1e-6);
+                  const halfTPx = thickPx * 0.5;
+                  const offPx = halfTPx + 18;
+                  const dAx = ax + nsx * offPx;
+                  const dAy = ay + nsy * offPx;
+                  const dBx = bx + nsx * offPx;
+                  const dBy = by + nsy * offPx;
+                  const dMx = (dAx + dBx) / 2;
+                  const dMy = (dAy + dBy) / 2;
+                  const tickIn = halfTPx + 3;
+                  const tickOut = offPx + 4;
+                  const aLen = Math.min(7, lenPx * 0.2);
+                  const aHalfW = 3;
+                  let deg = (Math.atan2(by - ay, bx - ax) * 180) / Math.PI;
+                  if (deg > 90) deg -= 180;
+                  if (deg <= -90) deg += 180;
+                  const dimColor = isCalWall ? '#22c55e' : isSel ? '#38bdf8' : '#94a3b8';
+                  const lenText = formatDistance(lenM, floor.units);
+                  const pillW = Math.max(40, lenText.length * 6.8 + 12);
+                  return (
+                    <g style={{ pointerEvents: 'none' }} opacity={isSel || isCalWall ? 0.96 : 0.78}>
+                      <line
+                        x1={ax + nsx * tickIn}
+                        y1={ay + nsy * tickIn}
+                        x2={ax + nsx * tickOut}
+                        y2={ay + nsy * tickOut}
+                        stroke={dimColor}
+                        strokeWidth={1}
+                        strokeOpacity={0.65}
+                      />
+                      <line
+                        x1={bx + nsx * tickIn}
+                        y1={by + nsy * tickIn}
+                        x2={bx + nsx * tickOut}
+                        y2={by + nsy * tickOut}
+                        stroke={dimColor}
+                        strokeWidth={1}
+                        strokeOpacity={0.65}
+                      />
+                      <line x1={dAx} y1={dAy} x2={dBx} y2={dBy} stroke={dimColor} strokeWidth={1.2} />
+                      <polygon
+                        points={`${dAx},${dAy} ${dAx + tsx * aLen + nsx * aHalfW},${dAy + tsy * aLen + nsy * aHalfW} ${dAx + tsx * aLen - nsx * aHalfW},${dAy + tsy * aLen - nsy * aHalfW}`}
+                        fill={dimColor}
+                      />
+                      <polygon
+                        points={`${dBx},${dBy} ${dBx - tsx * aLen + nsx * aHalfW},${dBy - tsy * aLen + nsy * aHalfW} ${dBx - tsx * aLen - nsx * aHalfW},${dBy - tsy * aLen - nsy * aHalfW}`}
+                        fill={dimColor}
+                      />
+                      <g transform={`rotate(${deg} ${dMx} ${dMy})`}>
+                        <rect
+                          x={dMx - pillW / 2}
+                          y={dMy - 8.5}
+                          width={pillW}
+                          height={17}
+                          rx={4}
+                          fill="rgba(7,11,18,0.92)"
+                          stroke={dimColor}
+                          strokeWidth={0.9}
+                        />
+                        <text
+                          x={dMx}
+                          y={dMy + 3.5}
+                          textAnchor="middle"
+                          fill={isSel ? '#7dd3fc' : '#e2e8f0'}
+                          fontSize={10.5}
+                          fontWeight={600}
+                          className="mono"
+                        >
+                          {lenText}
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })()}
                 {(isSel || isCalWall) && (
                   <>
                     <circle cx={ax} cy={ay} r={6} fill="#0f172a" stroke={strokeColor} strokeWidth={2.5} />
                     <circle cx={bx} cy={by} r={6} fill="#0f172a" stroke={strokeColor} strokeWidth={2.5} />
-                    <rect x={mx - 36} y={my - 22} width={72} height={18} rx={5} fill="rgba(11,15,23,0.9)" stroke={strokeColor} strokeWidth={1} />
-                    <text x={mx} y={my - 9} textAnchor="middle" fill="#e2e8f0" fontSize={11} fontWeight={600}>
-                      {formatDistance(lenM, floor.units)}
-                    </text>
                   </>
                 )}
               </g>
@@ -900,13 +1496,71 @@ export function FloorplanBlueprint2D({
           })}
         </g>
 
+        {/* CAD Alignment & Snap Guides */}
+        {activeSnapGuides.length > 0 && (
+          <g style={{ pointerEvents: 'none' }}>
+            {activeSnapGuides.map((guide, gIdx) => {
+              const [fx, fy] = worldToSvg(guide.from);
+              const [tx, ty] = worldToSvg(guide.to);
+              if (guide.kind === 'endpoint') {
+                return (
+                  <circle
+                    key={`sg-${gIdx}`}
+                    cx={tx}
+                    cy={ty}
+                    r={8}
+                    fill="none"
+                    stroke="#22c55e"
+                    strokeWidth={2}
+                  />
+                );
+              }
+              const isCornerAlign = guide.kind === 'align_x' || guide.kind === 'align_y';
+              const stroke = isCornerAlign ? '#f59e0b' : '#22c55e';
+              return (
+                <g key={`sg-${gIdx}`}>
+                  <line
+                    x1={fx}
+                    y1={fy}
+                    x2={tx}
+                    y2={ty}
+                    stroke={stroke}
+                    strokeWidth={1.5}
+                    strokeDasharray="4 4"
+                  />
+                  {isCornerAlign && <circle cx={fx} cy={fy} r={4} fill="#f59e0b" />}
+                </g>
+              );
+            })}
+          </g>
+        )}
+
         {/* Drawing / Stamp / Scale Preview */}
         {drawStart && cursorWorld && (tool === 'draw_wall' || tool === 'draw_divider') && (() => {
           const [ax, ay] = worldToSvg(drawStart);
           const [bx, by] = worldToSvg(cursorWorld);
           const len = Math.hypot(cursorWorld[0] - drawStart[0], cursorWorld[1] - drawStart[1]);
+          const badgeText = activeSnapAngleLabel
+            ? `${formatDistance(len, floor.units)} • ${activeSnapAngleLabel}`
+            : formatDistance(len, floor.units);
+          const badgeW = Math.max(72, badgeText.length * 7 + 16);
+          const previewPoly =
+            tool === 'draw_wall'
+              ? computeWallFootprintPolygon(
+                  { a: drawStart, b: cursorWorld, kind: 'wall', thicknessM: null },
+                  floor.defaultWallThicknessM,
+                )
+              : null;
           return (
             <g style={{ pointerEvents: 'none' }}>
+              {previewPoly && (
+                <polygon
+                  points={previewPoly.map((p) => worldToSvg(p).join(',')).join(' ')}
+                  fill="rgba(56, 189, 248, 0.22)"
+                  stroke="#38bdf8"
+                  strokeWidth={1.2}
+                />
+              )}
               <line
                 x1={ax}
                 y1={ay}
@@ -919,16 +1573,23 @@ export function FloorplanBlueprint2D({
               <circle cx={ax} cy={ay} r={5} fill="#38bdf8" />
               <circle cx={bx} cy={by} r={5} fill="#38bdf8" />
               <rect
-                x={(ax + bx) / 2 - 36}
+                x={(ax + bx) / 2 - badgeW / 2}
                 y={(ay + by) / 2 - 22}
-                width={72}
+                width={badgeW}
                 height={18}
                 rx={5}
                 fill="rgba(11,15,23,0.92)"
-                stroke="#38bdf8"
+                stroke={activeSnapAngleLabel ? '#22c55e' : '#38bdf8'}
               />
-              <text x={(ax + bx) / 2} y={(ay + by) / 2 - 9} textAnchor="middle" fill="#7dd3fc" fontSize={11} fontWeight={600}>
-                {formatDistance(len, floor.units)}
+              <text
+                x={(ax + bx) / 2}
+                y={(ay + by) / 2 - 9}
+                textAnchor="middle"
+                fill={activeSnapAngleLabel ? '#86efac' : '#7dd3fc'}
+                fontSize={11}
+                fontWeight={600}
+              >
+                {badgeText}
               </text>
             </g>
           );
@@ -995,6 +1656,40 @@ export function FloorplanBlueprint2D({
             );
           })}
         </g>
+
+        {/* 3D Calibration Landmarks Preview */}
+        {calibrationLandmarks.length > 0 && (
+          <g style={{ pointerEvents: 'none' }}>
+            {calibrationLandmarks.map((lm, idx) => {
+              const [lx, ly] = worldToSvg([lm.point3d[0], lm.point3d[1]]);
+              return (
+                <g key={lm.id}>
+                  <circle
+                    cx={lx}
+                    cy={ly}
+                    r={9}
+                    fill="#f59e0b"
+                    stroke="#ffffff"
+                    strokeWidth={2}
+                  />
+                  <text
+                    x={lx}
+                    y={ly - 13}
+                    textAnchor="middle"
+                    fill="#fef3c7"
+                    fontSize={11}
+                    fontWeight={700}
+                    stroke="#070b12"
+                    strokeWidth={3.5}
+                    paintOrder="stroke"
+                  >
+                    #{idx + 1} {lm.label.slice(0, 14)}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        )}
 
         {/* Lights */}
         <g>
@@ -1112,7 +1807,7 @@ export function FloorplanBlueprint2D({
         <button
           className={`btn ${tool === 'draw_wall' ? 'primary' : ''}`}
           onClick={() => { setDrawStart(null); setTool('draw_wall'); }}
-          title="Draw Wall Chain (W)"
+          title="Draw Wall (2 clicks) (W)"
         >
           <PenLine size={14} /> Wall
         </button>
@@ -1133,7 +1828,7 @@ export function FloorplanBlueprint2D({
         <button
           className={`btn ${tool === 'draw_divider' ? 'primary' : ''}`}
           onClick={() => { setDrawStart(null); setTool('draw_divider'); }}
-          title="Draw Invisible Room Divider (D)"
+          title="Draw Invisible Room Divider (2 clicks) (D)"
         >
           <Scissors size={14} /> Divider
         </button>
@@ -1151,15 +1846,133 @@ export function FloorplanBlueprint2D({
         >
           <ImageIcon size={14} /> Trace
         </button>
-        <label className="pill" style={{ cursor: 'pointer', gap: 5 }}>
-          <input
-            type="checkbox"
-            checked={snapEnabled}
-            onChange={(e) => setSnapEnabled(e.target.checked)}
-            style={{ width: 'auto', minHeight: 0 }}
-          />
-          Snap
-        </label>
+        <button
+          className="btn"
+          disabled={!canUndo}
+          onClick={() => onUndo?.()}
+          title="Undo (Ctrl+Z)"
+        >
+          <Undo2 size={14} /> Undo
+        </button>
+        {onRotateFloor && (
+          <>
+            <button
+              className="btn"
+              disabled={rotatingFloor}
+              onClick={() => onRotateFloor('ccw')}
+              title="Rotate entire floorplan + cameras 90° counter-clockwise"
+            >
+              <RotateCcw size={14} />
+            </button>
+            <button
+              className="btn"
+              disabled={rotatingFloor}
+              onClick={() => onRotateFloor('cw')}
+              title="Rotate entire floorplan + cameras 90° clockwise"
+            >
+              <RotateCw size={14} /> 90°
+            </button>
+          </>
+        )}
+        <ToggleSwitch
+          compact
+          checked={gridSnapEnabled}
+          onChange={setGridSnapEnabled}
+          label="Grid Snap"
+          title="Snap coordinates and lengths to grid lines (turn off for free in-between-grid lengths)"
+        />
+        <ToggleSwitch
+          compact
+          checked={orthoSnapEnabled}
+          onChange={setOrthoSnapEnabled}
+          label="90° Align"
+          title="Snap to wall corners, cardinal 0°/90°/45° angles, perpendiculars, and corner alignment guides"
+        />
+        <ToggleSwitch
+          compact
+          checked={gridVisible}
+          onChange={(v) => onChangeGridVisible?.(v)}
+          label="Grid"
+          title="Show or hide the blueprint grid"
+        />
+        {gridVisible && (() => {
+          const gridPresets = isImperial
+            ? [
+                { label: '5 ft', stepM: feetToMeters(5) },
+                { label: '2 ft', stepM: feetToMeters(2) },
+                { label: '1 ft', stepM: feetToMeters(1) },
+                { label: '6 in', stepM: feetToMeters(0.5) },
+                { label: '3 in', stepM: feetToMeters(0.25) },
+                { label: '1 in', stepM: feetToMeters(1 / 12) },
+              ]
+            : [
+                { label: '1 m', stepM: 1 },
+                { label: '0.5 m', stepM: 0.5 },
+                { label: '0.25 m', stepM: 0.25 },
+                { label: '10 cm', stepM: 0.1 },
+                { label: '5 cm', stepM: 0.05 },
+                { label: '1 cm', stepM: 0.01 },
+              ];
+          const matchedPreset =
+            gridStepM === null
+              ? 'auto'
+              : gridPresets.find((p) => Math.abs(p.stepM - gridStepM) < 1e-4)?.label ?? 'custom';
+          const showCustomInput = customGridMode || matchedPreset === 'custom';
+          const effectiveGridStepM = gridStepM ?? adaptiveGrid.stepM;
+          return (
+            <div className="row" style={{ gap: 4 }}>
+              <select
+                aria-label="Grid spacing"
+                value={showCustomInput && matchedPreset === 'auto' ? 'custom' : matchedPreset}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === 'auto') {
+                    setCustomGridMode(false);
+                    onChangeGridStepM?.(null);
+                  } else if (val === 'custom') {
+                    setCustomGridMode(true);
+                    if (gridStepM === null) {
+                      onChangeGridStepM?.(adaptiveGrid.stepM);
+                    }
+                  } else {
+                    const preset = gridPresets.find((p) => p.label === val);
+                    if (preset) {
+                      setCustomGridMode(false);
+                      onChangeGridStepM?.(preset.stepM);
+                    }
+                  }
+                }}
+                title="Grid line & snap spacing"
+              >
+                <option value="auto">Grid: Auto</option>
+                {gridPresets.map((p) => (
+                  <option key={p.label} value={p.label}>
+                    Grid: {p.label}
+                  </option>
+                ))}
+                <option value="custom">Grid: Custom...</option>
+              </select>
+              {showCustomInput && (
+                <>
+                  <NumberInput
+                    min={isImperial ? 0.005 : 0.001}
+                    max={isImperial ? 100 : 30}
+                    decimals={3}
+                    style={{ width: 78 }}
+                    ariaLabel="Custom grid size"
+                    value={toDisp(effectiveGridStepM)}
+                    onChange={(v) =>
+                      onChangeGridStepM?.(Math.max(0.001, Math.min(30, fromDisp(v))))
+                    }
+                  />
+                  <span className="pill" style={{ padding: '4px 7px', minHeight: 32 }}>
+                    {floor.units}
+                  </span>
+                </>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Tool contextual options */}
@@ -1211,15 +2024,12 @@ export function FloorplanBlueprint2D({
             value={toDisp(openingWidthM)}
             onChange={(v) => setOpeningWidthM(Math.max(0.15, fromDisp(v)))}
           />
-          <label className="row" style={{ gap: 5, fontSize: 12 }}>
-            <input
-              type="checkbox"
-              checked={keepDividerOnOpening}
-              onChange={(e) => setKeepDividerOnOpening(e.target.checked)}
-              style={{ width: 'auto', minHeight: 0 }}
-            />
-            Keep room divider
-          </label>
+          <ToggleSwitch
+            compact
+            checked={keepDividerOnOpening}
+            onChange={setKeepDividerOnOpening}
+            label="Keep room divider"
+          />
         </div>
       )}
 
@@ -1237,18 +2047,19 @@ export function FloorplanBlueprint2D({
             </label>
             {floor.backdrop && (
               <>
-                <button
-                  className="btn"
-                  onClick={() =>
+                <ToggleSwitch
+                  compact
+                  checked={floor.backdrop.visible}
+                  onChange={(nextVisible) =>
                     onUpdateFloor((prev) =>
                       prev.backdrop
-                        ? { ...prev, backdrop: { ...prev.backdrop, visible: !prev.backdrop.visible } }
+                        ? { ...prev, backdrop: { ...prev.backdrop, visible: nextVisible } }
                         : prev,
                     )
                   }
-                >
-                  {floor.backdrop.visible ? 'Hide' : 'Show'}
-                </button>
+                  onLabel="Visible"
+                  offLabel="Hidden"
+                />
                 <button
                   className="btn danger"
                   onClick={async () => {
@@ -1353,6 +2164,12 @@ export function FloorplanBlueprint2D({
               Math.hypot(selectedWall.b[0] - selectedWall.a[0], selectedWall.b[1] - selectedWall.a[1]),
               floor.units,
             )}
+            {selectedWall.kind === 'wall' &&
+              resolveWallThicknessM(selectedWall, floor.defaultWallThicknessM) > 0 &&
+              ` × ${formatWallThickness(
+                resolveWallThicknessM(selectedWall, floor.defaultWallThicknessM),
+                floor.units,
+              )}`}
             )
           </span>
           {onEditSelectedWall && (
@@ -1361,20 +2178,24 @@ export function FloorplanBlueprint2D({
             </button>
           )}
           {selectedWall.kind === 'wall' && (
-            <button
-              className={`btn ${selectedWall.blocking === 'opaque' ? 'danger' : 'success'}`}
-              onClick={() =>
+            <ToggleSwitch
+              compact
+              offTone="passthrough"
+              tone="opaque"
+              checked={selectedWall.blocking === 'opaque'}
+              onChange={(opaque) =>
                 commitWalls(
                   floor.walls.map((w) =>
                     w.id === selectedWall.id
-                      ? { ...w, blocking: w.blocking === 'opaque' ? 'pass_through' : 'opaque' }
+                      ? { ...w, blocking: opaque ? 'opaque' : 'pass_through' }
                       : w,
                   ),
                 )
               }
-            >
-              {selectedWall.blocking === 'opaque' ? 'Opaque (Blocks Rays)' : 'Pass-Through'}
-            </button>
+              offLabel="Pass-Through"
+              onLabel="Opaque"
+              title="Toggle whether this wall lets pointing rays pass through or blocks them"
+            />
           )}
           {calibrationMode && selectedWall.kind === 'wall' && onChangeCalibrationWallRef && (
             <button
@@ -1390,11 +2211,6 @@ export function FloorplanBlueprint2D({
               }
             >
               <FlipHorizontal size={14} /> Flip Cal Side
-            </button>
-          )}
-          {onEditSelectedWall && (
-            <button className="btn primary" onClick={onEditSelectedWall}>
-              <Pencil size={14} /> Edit Coords
             </button>
           )}
           {selectedWall.kind === 'wall' && (
@@ -1415,28 +2231,74 @@ export function FloorplanBlueprint2D({
       )}
 
       {/* Bottom Zoom Controls & Scale Bar */}
+      {landmarkPickMode && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 56,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 25,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            padding: '7px 12px',
+            borderRadius: 8,
+            background: 'rgba(120, 53, 15, 0.92)',
+            border: '1px solid rgba(251, 191, 36, 0.6)',
+            color: '#fef3c7',
+            fontSize: 12,
+            fontWeight: 600,
+            boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+            maxWidth: '90%',
+          }}
+        >
+          <span>
+            Click any wall corner, wall edge, or spot on the 2D Blueprint to add a 3D Landmark
+          </span>
+          {onCancelLandmarkPick && (
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '3px 8px', fontSize: 11 }}
+              onClick={onCancelLandmarkPick}
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="blueprint-bottom-controls">
         <div className="pill" style={{ gap: 8 }}>
           <span
             style={{
               display: 'inline-block',
-              width: Math.max(24, Math.min(140, scaleBarPx)),
+              width: Math.max(24, Math.min(220, scaleBarPx)),
               height: 4,
               borderLeft: '2px solid #94a3b8',
               borderRight: '2px solid #94a3b8',
               borderBottom: '2px solid #94a3b8',
             }}
           />
-          <span className="mono">{formatDistance(scaleBarMeters, floor.units)}</span>
+          <span className="mono">{formatScaleBarDistance(adaptiveGrid.majorDisp, floor.units)}</span>
         </div>
         <div className="row" style={{ gap: 4 }}>
-          <button className="btn" onClick={() => setPxPerM((p) => Math.max(20, p * 0.85))} title="Zoom Out">
+          <button
+            className="btn"
+            onClick={() => zoomAt(size.w / 2, size.h / 2, 1 / 1.35)}
+            title="Zoom Out"
+          >
             <Minus size={14} />
           </button>
           <button className="btn" onClick={fitToFloor} title="Fit Floorplan">
             <Maximize2 size={14} /> Fit
           </button>
-          <button className="btn" onClick={() => setPxPerM((p) => Math.min(260, p * 1.18))} title="Zoom In">
+          <button
+            className="btn"
+            onClick={() => zoomAt(size.w / 2, size.h / 2, 1.35)}
+            title="Zoom In"
+          >
             <Plus size={14} />
           </button>
         </div>

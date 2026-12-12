@@ -148,3 +148,46 @@ def test_solve_extrinsics_from_angled_floorplan_wall_and_wireframe():
     assert res["reprojectionErrorPx"] < 1.0
     pos_err = np.linalg.norm(np.array(res["cameraPositionRoom"]) - true_cam)
     assert pos_err < 0.05
+
+
+def test_solve_extrinsics_from_nonplanar_3d_landmarks_and_radial_limit():
+    import cv2
+    from charuco import _monotonic_radial_limit
+
+    # Typical wide-angle negative k1/k2 should clamp before fold-back
+    lim_wide = _monotonic_radial_limit(np.array([-0.42, 0.08, 0.0, 0.0, 0.0]))
+    assert 0.5 < lim_wide < 1.15
+    lim_clean = _monotonic_radial_limit(np.array([0.0, 0.0, 0.0, 0.0, 0.0]))
+    assert lim_clean == 1.25
+
+    true_cam = np.array([1.1, 0.4, 2.05], dtype=np.float64)
+    target = np.array([2.5, 3.8, 1.5], dtype=np.float64)
+    R, t_vec = look_at_room_to_camera(true_cam, target)
+    K, dist = default_sim_intrinsics(1280, 720)
+
+    # 5 non-coplanar 3D landmarks (e.g. partial ceiling corner, ceiling light, chair, sofa back, doorframe)
+    landmarks_3d = np.array(
+        [
+            [0.6, 4.2, 2.45],
+            [2.4, 2.5, 2.40],
+            [3.2, 4.2, 1.85],
+            [1.4, 3.6, 0.85],
+            [3.8, 2.9, 1.10],
+        ],
+        dtype=np.float64,
+    )
+    rvec, _ = cv2.Rodrigues(R)
+    proj, _ = cv2.projectPoints(landmarks_3d, rvec, t_vec, K, dist)
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    res = solve_extrinsics_from_points(
+        blank,
+        proj.reshape(-1, 2).tolist(),
+        landmarks_3d.tolist(),
+        K.tolist(),
+        dist.tolist(),
+        [4.8, 4.5, 2.5],
+        floor_bounds=[0.0, 0.0, 4.8, 4.5, 2.5],
+    )
+    assert res["reprojectionErrorPx"] < 1.5
+    pos_err = np.linalg.norm(np.array(res["cameraPositionRoom"]) - true_cam)
+    assert pos_err < 0.08

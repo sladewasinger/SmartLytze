@@ -19,7 +19,7 @@ RUN npm run build
 # Prune devDependencies so only runtime Node deps remain
 RUN npm prune --omit=dev
 
-FROM python:3.12-slim-bookworm
+FROM python:3.11-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \

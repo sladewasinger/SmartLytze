@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, CheckCircle2, Eye, EyeOff, Mic, Radio, RefreshCw, Trash2 } from 'lucide-react';
+import { Camera, CheckCircle2, Eye, EyeOff, Mic, Radio, RefreshCw, Trash2, Volume2 } from 'lucide-react';
 import type { CameraConfig, FloorConfig } from '@smartlytze/contracts';
 import { apiUrl, isIngressMode } from '../api';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface Props {
   floor: FloorConfig;
@@ -39,6 +40,9 @@ export function CameraFeedPanel({
   const [streamUrl, setStreamUrl] = useState('');
   const [showStreamUrl, setShowStreamUrl] = useState(false);
   const [audioTriggerEnabled, setAudioTriggerEnabled] = useState(true);
+  const [speakerBeepEnabled, setSpeakerBeepEnabled] = useState(true);
+  const [beeping, setBeeping] = useState(false);
+  const [beepRes, setBeepRes] = useState<{ ok: boolean; text: string } | null>(null);
   const [overlay, setOverlay] = useState<'none' | 'pose' | 'charuco'>('pose');
   const [probeRes, setProbeRes] = useState<ProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
@@ -209,6 +213,38 @@ export function CameraFeedPanel({
     }
   };
 
+  const handleTestBeep = async () => {
+    if (!activeCam) return;
+    setBeeping(true);
+    setBeepRes(null);
+    const preset = floor.speakerBeepPreset ?? 'classic';
+    try {
+      const res = await fetch(apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/speaker/beep`), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cue: 'wake', preset, asyncPlay: false }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setBeepRes({
+          ok: true,
+          text: data.skipped
+            ? 'Skipped: camera beep sound preset is Silent (Off)'
+            : `Speaker chime played (${preset} • ${data.codec ?? 'RTSP'} @ ${data.sampleRate ?? 8000} Hz)`,
+        });
+      } else {
+        setBeepRes({
+          ok: false,
+          text: data.error ?? data.detail ?? `Beep failed (HTTP ${res.status})`,
+        });
+      }
+    } catch (err) {
+      setBeepRes({ ok: false, text: `Beep request failed: ${String(err)}` });
+    } finally {
+      setBeeping(false);
+    }
+  };
+
   const handleProbe = async (useExisting = false) => {
     setProbing(true);
     setProbeRes(null);
@@ -266,6 +302,7 @@ export function CameraFeedPanel({
           sourceType,
           streamUrl: sourceType === 'simulated' ? undefined : streamUrl.trim(),
           audioTriggerEnabled,
+          speakerBeepEnabled,
           enabled: true,
         }),
       });
@@ -313,6 +350,7 @@ export function CameraFeedPanel({
     setCamName(c.name);
     setSourceType(c.sourceType);
     setAudioTriggerEnabled(c.audioTriggerEnabled);
+    setSpeakerBeepEnabled(c.speakerBeepEnabled ?? true);
     setStreamUrl('');
   };
 
@@ -322,6 +360,7 @@ export function CameraFeedPanel({
     setCamName(`Camera ${nextIdx}`);
     setSourceType('rtsp');
     setAudioTriggerEnabled(true);
+    setSpeakerBeepEnabled(true);
     setStreamUrl('');
     setStatusMsg(null);
   };
@@ -412,7 +451,17 @@ export function CameraFeedPanel({
             <button className="btn" onClick={() => void handleTestClap()}>
               <Mic size={14} /> Simulate {floor.clapCount}-Clap Trigger
             </button>
+            {activeCam.sourceType === 'rtsp' && (
+              <button className="btn" disabled={beeping} onClick={() => void handleTestBeep()}>
+                <Volume2 size={14} /> {beeping ? 'Beeping...' : 'Test Camera Beep'}
+              </button>
+            )}
           </div>
+          {beepRes && (
+            <div className={`pill ${beepRes.ok ? 'ok' : 'err'}`} style={{ borderRadius: 8, padding: 8 }}>
+              <span className="mono">{beepRes.text}</span>
+            </div>
+          )}
           {audioStatus && (
             <div
               className={`pill ${audioStatus.inferenceActive ? 'ok' : audioStatus.lastError ? 'warn' : ''}`}
@@ -476,17 +525,30 @@ export function CameraFeedPanel({
               <option value="webcam">Local USB Webcam (index 0)</option>
             </select>
           </label>
-          <label className="field">
-            Built-in Mic Clap Trigger
-            <select
-              value={audioTriggerEnabled ? 'yes' : 'no'}
-              onChange={(e) => setAudioTriggerEnabled(e.target.value === 'yes')}
-            >
-              <option value="yes">Enabled (RTSP audio)</option>
-              <option value="no">Disabled</option>
-            </select>
-          </label>
+          <div className="field">
+            <span>Built-in Mic Clap Trigger</span>
+            <ToggleSwitch
+              tone="success"
+              checked={audioTriggerEnabled}
+              onChange={setAudioTriggerEnabled}
+              offLabel="Off"
+              onLabel="Enabled"
+            />
+          </div>
         </div>
+
+        {sourceType === 'rtsp' && (
+          <div className="field">
+            <span>Camera Speaker Beeps (Thingino ONVIF)</span>
+            <ToggleSwitch
+              tone="success"
+              checked={speakerBeepEnabled}
+              onChange={setSpeakerBeepEnabled}
+              offLabel="Off"
+              onLabel="Enabled"
+            />
+          </div>
+        )}
 
         {sourceType !== 'simulated' && (
           <label className="field">

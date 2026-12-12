@@ -73,7 +73,7 @@ class PoseEstimator:
         self._downloading: bool = False
         self._lock = threading.Lock()
         self._download_lock = threading.Lock()
-        self._cache: dict[str, tuple[float, int | None, dict[str, Any] | None]] = {}
+        self._cache: dict[str, tuple[float, int | None, bool, dict[str, Any] | None]] = {}
 
     def _path_for_variant(self, variant: str) -> str:
         return os.path.join(self.model_dir, f"pose_landmarker_{variant}.task")
@@ -268,15 +268,16 @@ class PoseEstimator:
         bgr: np.ndarray,
         camera_id: str | None = None,
         frame_seq: int | None = None,
+        relaxed: bool = False,
     ) -> dict[str, Any] | None:
         now = time.monotonic()
         if camera_id:
             with self._lock:
                 cached = self._cache.get(camera_id)
-            if cached and (
+            if cached and cached[2] == relaxed and (
                 (frame_seq is not None and cached[1] == frame_seq) or (now - cached[0]) < 0.08
             ):
-                return cached[2]
+                return cached[3]
 
         if not self.ensure_loaded(allow_download=False):
             return None
@@ -299,10 +300,10 @@ class PoseEstimator:
                 now = time.monotonic()
                 with self._lock:
                     cached = self._cache.get(camera_id)
-                if cached and (
+                if cached and cached[2] == relaxed and (
                     (frame_seq is not None and cached[1] == frame_seq) or (now - cached[0]) < 0.08
                 ):
-                    return cached[2]
+                    return cached[3]
                 try:
                     with self._lock:
                         landmarker = self._video_landmarkers.get(camera_id)
@@ -338,7 +339,7 @@ class PoseEstimator:
         if not res.pose_landmarks:
             if camera_id:
                 with self._lock:
-                    self._cache[camera_id] = (now, frame_seq, None)
+                    self._cache[camera_id] = (now, frame_seq, relaxed, None)
             return None
 
         lm = res.pose_landmarks[0]
@@ -351,10 +352,10 @@ class PoseEstimator:
             for p in lm
         ]
 
-        if not _is_plausible_human_pose(img_lms, w, h):
+        if not _is_plausible_human_pose(img_lms, w, h, relaxed=relaxed):
             if camera_id:
                 with self._lock:
-                    self._cache[camera_id] = (now, frame_seq, None)
+                    self._cache[camera_id] = (now, frame_seq, relaxed, None)
             return None
 
         # MediaPipe pose_world_landmarks is in OpenCV camera-aligned axes:
@@ -380,7 +381,7 @@ class PoseEstimator:
         }
         if camera_id:
             with self._lock:
-                self._cache[camera_id] = (now, frame_seq, result)
+                self._cache[camera_id] = (now, frame_seq, relaxed, result)
         return result
 
 
@@ -388,11 +389,12 @@ def _is_plausible_human_pose(
     img_lms: list[list[float]],
     img_w: int,
     img_h: int,
+    relaxed: bool = False,
 ) -> bool:
     """
     Reject obvious furniture/background false positives (upside-down, tiny, or low-confidence torsos)
-    while accepting side-profile / perpendicular stances where one shoulder is occluded and 2D
-    shoulder width collapses.
+    while accepting side-profile stances. When relaxed=True (active audio-triggered aim window),
+    allows horizontal/reclined couch poses where torso and head are nearly level or legs are hidden.
     """
     if len(img_lms) < 25:
         return False
@@ -400,6 +402,29 @@ def _is_plausible_human_pose(
     nose = img_lms[0]
     l_sh, r_sh = img_lms[11], img_lms[12]
     l_hip, r_hip = img_lms[23], img_lms[24]
+
+    if relaxed:
+        has_shoulder = max(l_sh[2], r_sh[2]) >= 0.35
+        has_head_and_arm = nose[2] >= 0.40 and max(
+            img_lms[i][2] for i in (13, 14, 15, 16)
+        ) >= 0.35
+        if not (has_shoulder or has_head_and_arm):
+            return False
+
+        upper_indices = [0, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24]
+        vis_upper = [img_lms[i] for i in upper_indices if i < len(img_lms) and img_lms[i][2] >= 0.30]
+        if len(vis_upper) < 3:
+            return False
+
+        xs = [p[0] for p in vis_upper]
+        ys = [p[1] for p in vis_upper]
+        dx = max(xs) - min(xs)
+        dy = max(ys) - min(ys)
+        if max(dx / max(img_w, 1), dy / max(img_h, 1)) < 0.04:
+            return False
+        if dx > img_w * 0.96 or dy > img_h * 0.96:
+            return False
+        return True
 
     # Require at least one confident shoulder (in 90-deg side profile the far shoulder is occluded)
     vis_shoulders = [p for p in (l_sh, r_sh) if p[2] >= 0.45]
@@ -754,6 +779,38 @@ def simulate_room_pose(
     }
 
 
+def _is_pose_horizontal_or_reclined(
+    image_landmarks: list[list[float]],
+    rel_room: np.ndarray,
+) -> bool:
+    """Detect whether the visible person is lying down / heavily reclined (skip Z=0 floor anchor)."""
+    sh_pts = [rel_room[i] for i in (11, 12) if i < len(image_landmarks) and image_landmarks[i][2] >= 0.35]
+    hip_pts = [rel_room[i] for i in (23, 24) if i < len(image_landmarks) and image_landmarks[i][2] >= 0.35]
+    ankle_pts = [rel_room[i] for i in (27, 28) if i < len(image_landmarks) and image_landmarks[i][2] >= 0.35]
+
+    lower_pts = hip_pts if hip_pts else ankle_pts
+    if sh_pts and lower_pts:
+        sh_c = np.mean(sh_pts, axis=0)
+        low_c = np.mean(lower_pts, axis=0)
+        vec = sh_c - low_c
+        dist = float(np.linalg.norm(vec))
+        if dist > 0.15 and abs(float(vec[2])) < 0.55 * dist:
+            return True
+
+    # 2D fallback: shoulders and hips nearly horizontal in image
+    sh_2d = [image_landmarks[i] for i in (11, 12) if i < len(image_landmarks) and image_landmarks[i][2] >= 0.35]
+    hip_2d = [image_landmarks[i] for i in (23, 24) if i < len(image_landmarks) and image_landmarks[i][2] >= 0.35]
+    if sh_2d and hip_2d:
+        sx = sum(p[0] for p in sh_2d) / len(sh_2d)
+        sy = sum(p[1] for p in sh_2d) / len(sh_2d)
+        hx = sum(p[0] for p in hip_2d) / len(hip_2d)
+        hy = sum(p[1] for p in hip_2d) / len(hip_2d)
+        if abs(sy - hy) < abs(sx - hx) * 0.75:
+            return True
+
+    return False
+
+
 def floor_anchor_localize(
     image_landmarks: list[list[float]],
     hip_relative_cam_landmarks: list[list[float]],
@@ -767,10 +824,10 @@ def floor_anchor_localize(
     """
     Transform MediaPipe camera-aligned hip-relative landmarks ([+X right, +Y down, +Z away])
     into calibrated room/floor coordinates (right-handed Z-up):
-    1. Prefer floor-plane ray intersection when >= 2 foot/ankle landmarks are visible,
-       rotating the skeleton from camera axes into room axes via R_room_to_cam.T.
-    2. Otherwise run solvePnP on visible body joints (sitting/occluded feet) and transform
-       camera-space joints into room space.
+    1. Prefer floor-plane ray intersection when standing and >= 2 foot/ankle landmarks are visible.
+    2. Otherwise run solvePnP on visible head/torso/limb joints (couch/sitting/reclined).
+    3. Otherwise estimate depth from monocular upper-body segment scale (upper_body_scale).
+    4. Fall back to room center if calibration/visibility is insufficient.
     """
     K = np.array(K_list, dtype=np.float64)
     dist = np.array(dist_list, dtype=np.float64)
@@ -791,6 +848,8 @@ def floor_anchor_localize(
     center_y = (min_y + max_y) * 0.5
     anchors_room: list[np.ndarray] = []
     anchors_rel_room: list[np.ndarray] = []
+
+    is_horizontal = _is_pose_horizontal_or_reclined(image_landmarks, rel_room)
 
     def _collect_plane_anchors(indices: list[int], plane_z: float) -> None:
         for idx in indices:
@@ -814,10 +873,11 @@ def floor_anchor_localize(
             anchors_room.append(hit)
             anchors_rel_room.append(rel_room[idx])
 
-    # Prefer heels/toes on Z=0; fall back to ankles on Z=0.08 only if fewer than 2 foot points are visible
-    _collect_plane_anchors([29, 30, 31, 32], plane_z=0.0)
-    if len(anchors_room) < 2:
-        _collect_plane_anchors([27, 28], plane_z=0.08)
+    if not is_horizontal:
+        # Prefer heels/toes on Z=0; fall back to ankles on Z=0.08 only if fewer than 2 foot points are visible
+        _collect_plane_anchors([29, 30, 31, 32], plane_z=0.0)
+        if len(anchors_room) < 2:
+            _collect_plane_anchors([27, 28], plane_z=0.08)
 
     if len(anchors_room) >= 2:
         med_room = np.median(anchors_room, axis=0)
@@ -829,15 +889,15 @@ def floor_anchor_localize(
         room_pts = (rel_room + offset).tolist()
         return [[round(v, 4) for v in row] for row in room_pts], "floor_anchor"
 
-    # Real solvePnP fallback using core torso/limb joints in camera-aligned frame
-    core_joint_indices = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
+    # Real solvePnP fallback using head + upper-body + limb joints in camera-aligned frame
+    core_joint_indices = [0, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
     obj_pts = []
     img_pts = []
     for idx in core_joint_indices:
         if idx >= len(image_landmarks) or idx >= len(hip_relative_cam_landmarks):
             continue
         u, v, vis = image_landmarks[idx]
-        if vis >= 0.45:
+        if vis >= 0.35:
             obj_pts.append(hip_relative_cam_landmarks[idx])
             img_pts.append([u, v])
 
@@ -876,6 +936,56 @@ def floor_anchor_localize(
         offset[2] = -float(anchors_rel_room[0][2])
         room_pts = (rel_room + offset).tolist()
         return [[round(v, 4) for v in row] for row in room_pts], "floor_anchor"
+
+    # Monocular upper-body scale depth fallback (e.g. reclined on couch with < 6 visible PnP joints)
+    segment_priors = [
+        (11, 12, 0.38),
+        (11, 13, 0.29),
+        (12, 14, 0.29),
+        (13, 15, 0.25),
+        (14, 16, 0.25),
+        (0, 11, 0.30),
+        (0, 12, 0.30),
+        (7, 8, 0.15),
+    ]
+    z_ests: list[float] = []
+    for i_idx, j_idx, prior_m in segment_priors:
+        if max(i_idx, j_idx) >= len(image_landmarks) or max(i_idx, j_idx) >= len(cam_rel):
+            continue
+        ui, vi, vis_i = image_landmarks[i_idx]
+        uj, vj, vis_j = image_landmarks[j_idx]
+        if vis_i < 0.35 or vis_j < 0.35:
+            continue
+        und_i = cv2.undistortPoints(np.array([[[ui, vi]]], dtype=np.float64), K, dist)[0, 0]
+        und_j = cv2.undistortPoints(np.array([[[uj, vj]]], dtype=np.float64), K, dist)[0, 0]
+        norm_span = math.hypot(float(und_i[0] - und_j[0]), float(und_i[1] - und_j[1]))
+        if norm_span < 1e-3:
+            continue
+        # Prefer cam_rel XY span to account for foreshortening; fall back to anthropometric prior
+        xy_span = math.hypot(
+            float(cam_rel[i_idx, 0] - cam_rel[j_idx, 0]),
+            float(cam_rel[i_idx, 1] - cam_rel[j_idx, 1]),
+        )
+        ref_len = xy_span if xy_span >= prior_m * 0.35 else prior_m
+        z_cand = ref_len / norm_span
+        if 0.35 <= z_cand <= 10.0:
+            z_ests.append(z_cand)
+
+    if z_ests:
+        z_cam = float(np.clip(np.median(z_ests), 0.45, 7.5))
+        best_anchor = max(
+            (idx for idx in (11, 12, 0, 13, 14, 15, 16) if idx < len(image_landmarks)),
+            key=lambda idx: image_landmarks[idx][2],
+            default=None,
+        )
+        if best_anchor is not None and image_landmarks[best_anchor][2] >= 0.35:
+            ua, va, _ = image_landmarks[best_anchor]
+            und_a = cv2.undistortPoints(np.array([[[ua, va]]], dtype=np.float64), K, dist)[0, 0]
+            cam_anchor = np.array([float(und_a[0]) * z_cam, float(und_a[1]) * z_cam, z_cam], dtype=np.float64)
+            room_anchor = R.T @ (cam_anchor - t_vec)
+            offset = room_anchor - rel_room[best_anchor]
+            room_pts = (rel_room + offset).tolist()
+            return [[round(v, 4) for v in row] for row in room_pts], "upper_body_scale"
 
     room_pts = (rel_room + np.array([center_x, center_y, 1.0])).tolist()
     return [[round(v, 4) for v in row] for row in room_pts], "center_fallback"

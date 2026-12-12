@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+- Pinned Linux container builds to Python 3.11 + `mediapipe==0.10.18` (baseline ARMv8.0 Cortex-A72 compatible) to fix the Raspberry Pi 4 `compiled with aes enabled` (`SIGILL`) crash.
+- Added high-frequency finger snap detection + rolling burst triggering with configurable mode and sensitivity.
+- Added direct Wyze Cam (Thingino) speaker chimes over ONVIF/RTSP backchannel (`wake`, `confirm`, `timeout`) with automatic mic self-trigger blanking.
+- Added relaxed horizontal/reclined couch pose support with upper-body PnP and monocular scale depth fallback.
+- Added `HandLandmarker` finger-gun fallback (with wrist/motion ROI cropping and IR contrast boost) when forearm pointing is not detected.
+
 ## 0.2.1
 
 - Added `libegl1` and `libgles2` system libraries required by MediaPipe Pose Landmarker in Linux containers (fixes `libEGL.so.1` error when loading pose models).

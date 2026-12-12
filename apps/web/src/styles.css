@@ -440,6 +440,15 @@ input:focus, select:focus, textarea:focus {
   background: #0284c7;
 }
 
+.blueprint-toolbar select,
+.blueprint-toolbar input {
+  width: auto;
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: rgba(18, 24, 38, 0.92);
+}
+
 .blueprint-subbar {
   position: absolute;
   top: 96px;
@@ -644,4 +653,188 @@ input:focus, select:focus, textarea:focus {
     min-width: 0;
     padding: 8px 6px;
   }
+}
+
+/* Dual-side Sliding Toggle Switch (.can-toggle) */
+.toggle-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.blueprint-toolbar .toggle-control.compact {
+  padding: 2px 3px 2px 9px;
+  border-radius: 8px;
+  background: rgba(18, 24, 38, 0.92);
+  border: 1px solid var(--border);
+  min-height: 32px;
+}
+
+.toggle-prefix {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.can-toggle {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  padding: 3px;
+  min-height: 36px;
+  border-radius: 9px;
+  background: #0c1220;
+  border: 1px solid #29364f;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  user-select: none;
+  font: inherit;
+  transition: border-color 160ms ease, background 160ms ease;
+}
+
+.field .can-toggle:not(.compact) {
+  width: 100%;
+}
+
+.can-toggle.compact {
+  min-height: 28px;
+  padding: 2px;
+  border-radius: 7px;
+  width: auto;
+}
+
+.can-toggle:hover:not(:disabled) {
+  border-color: #475569;
+}
+
+.can-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.can-toggle:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.can-toggle-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: 6px;
+  border: 1px solid transparent;
+  transition:
+    transform 190ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 180ms ease,
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.can-toggle.compact .can-toggle-thumb {
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 5px;
+}
+
+.can-toggle:not(.checked) .can-toggle-thumb {
+  transform: translateX(0);
+}
+
+.can-toggle.checked .can-toggle-thumb {
+  transform: translateX(100%);
+}
+
+/* Left / Off active tones */
+.can-toggle:not(.checked).off-tone-muted .can-toggle-thumb {
+  background: linear-gradient(180deg, #334155, #1e293b);
+  border-color: #475569;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+
+.can-toggle:not(.checked).off-tone-success .can-toggle-thumb {
+  background: linear-gradient(180deg, #16a34a, #15803d);
+  border-color: #22c55e;
+  box-shadow: 0 0 10px rgba(34, 197, 94, 0.32);
+}
+
+.can-toggle:not(.checked).off-tone-accent .can-toggle-thumb {
+  background: linear-gradient(180deg, #0ea5e9, #0284c7);
+  border-color: #38bdf8;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.32);
+}
+
+.can-toggle:not(.checked).off-tone-passthrough .can-toggle-thumb {
+  background: rgba(253, 224, 71, 0.24);
+  border-color: rgba(253, 224, 71, 0.75);
+  box-shadow: 0 0 10px rgba(253, 224, 71, 0.22);
+}
+
+/* Right / On active tones */
+.can-toggle.checked.tone-accent .can-toggle-thumb {
+  background: linear-gradient(180deg, #0ea5e9, #0284c7);
+  border-color: #38bdf8;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.35);
+}
+
+.can-toggle.checked.tone-success .can-toggle-thumb {
+  background: linear-gradient(180deg, #22c55e, #15803d);
+  border-color: #4ade80;
+  box-shadow: 0 0 10px rgba(34, 197, 94, 0.35);
+}
+
+.can-toggle.checked.tone-warn .can-toggle-thumb {
+  background: linear-gradient(180deg, #f59e0b, #b45309);
+  border-color: #fbbf24;
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.35);
+}
+
+.can-toggle.checked.tone-opaque .can-toggle-thumb {
+  background: repeating-linear-gradient(135deg, #1f2937, #1f2937 5px, #4b5563 5px, #4b5563 8px);
+  border-color: #94a3b8;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+}
+
+.can-toggle-opt {
+  position: relative;
+  z-index: 1;
+  padding: 4px 10px;
+  text-align: center;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #94a3b8;
+  transition: color 160ms ease;
+}
+
+.can-toggle.compact .can-toggle-opt {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.can-toggle:hover:not(:disabled) .can-toggle-opt {
+  color: #cbd5e1;
+}
+
+.can-toggle:not(.checked) .opt-off,
+.can-toggle.checked .opt-on {
+  color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.can-toggle:not(.checked).off-tone-passthrough .opt-off {
+  color: #fef9c3;
+}
+
+.can-toggle.checked.tone-opaque .opt-on {
+  color: #ffffff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
 }

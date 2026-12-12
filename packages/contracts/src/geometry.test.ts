@@ -2,11 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CharucoBoardSpecSchema,
+  DEFAULT_WALL_THICKNESS_M,
   FloorConfigSchema,
+  LightFixtureSchema,
   RoomConfigSchema,
+  WallSegmentSchema,
+  computeAdaptiveBlueprintGrid,
   computeFloorBounds,
   computeWallBoardGeometry,
+  computeWallFootprintPolygon,
   computeWallSegmentBoardGeometry,
+  createFloorHistory,
   createSampleMainFloor,
   detectEnclosedRooms,
   duplicateLightFixture,
@@ -14,17 +20,27 @@ import {
   findRoomForPoint,
   formatDistance,
   formatNumericInput,
+  formatScaleBarDistance,
+  formatWallThickness,
   getWallCornersRoom,
   getWallSegmentCorners3d,
   metersToFeet,
   parseNumericInput,
+  recordFloorHistory,
+  redoFloorHistory,
+  resolveWallThicknessM,
   roomToThreeJs,
   selectPointingTarget,
   shouldSyncNumericInputValue,
+  snapBlueprintPoint,
   threeJsToRoom,
+  undoFloorHistory,
+  rotateCalibrationExtrinsics90,
+  rotateFloorPlan90,
   updateWallEndpoint,
   wallEndFromLengthAndAngle,
   wallSegmentLengthAndAngleDeg,
+  type CalibrationProfile,
   type LightFixture,
   type WallSegment,
 } from './index.js';
@@ -70,6 +86,7 @@ test('selectPointingTarget selects light within cone and rejects lights behind w
       enabled: true,
       actionOverride: null,
       clapCountOverride: null,
+      beepPresetOverride: null,
     },
     {
       id: 'behind',
@@ -81,6 +98,7 @@ test('selectPointingTarget selects light within cone and rejects lights behind w
       enabled: true,
       actionOverride: null,
       clapCountOverride: null,
+      beepPresetOverride: null,
     },
   ];
   const res = selectPointingTarget([1.0, 2.0, 1.4], [2.0, 0.0, 1.0], lights, 12);
@@ -102,6 +120,7 @@ test('selectPointingTarget flags ambiguous closely spaced targets with different
       enabled: true,
       actionOverride: null,
       clapCountOverride: null,
+      beepPresetOverride: null,
     },
     {
       id: 'b',
@@ -113,6 +132,7 @@ test('selectPointingTarget flags ambiguous closely spaced targets with different
       enabled: true,
       actionOverride: null,
       clapCountOverride: null,
+      beepPresetOverride: null,
     },
   ];
   const res = selectPointingTarget([1.0, 2.0, 1.4], [2.5, 0.0, 1.0], lights, 15, 3.0);
@@ -132,6 +152,7 @@ test('selectPointingTarget deduplicates closely spaced fixtures sharing the same
       enabled: true,
       actionOverride: null,
       clapCountOverride: null,
+      beepPresetOverride: null,
     },
     {
       id: 'can-2',
@@ -143,6 +164,7 @@ test('selectPointingTarget deduplicates closely spaced fixtures sharing the same
       enabled: true,
       actionOverride: null,
       clapCountOverride: null,
+      beepPresetOverride: null,
     },
   ];
   const res = selectPointingTarget([1.0, 2.0, 1.4], [2.5, 0.0, 1.0], lights, 15, 3.0);
@@ -161,6 +183,7 @@ test('selectPointingTarget uses exact ray-AABB intersection for linear box light
     enabled: true,
     actionOverride: null,
     clapCountOverride: null,
+    beepPresetOverride: null,
   };
 
   // Pointing straight at one end of the 2m bar (x=3.8, y=2.0, z=2.4) should hit the AABB
@@ -313,6 +336,7 @@ test('selectPointingTarget blocks rays through opaque walls but allows pass-thro
     enabled: true,
     actionOverride: null,
     clapCountOverride: null,
+    beepPresetOverride: null,
   };
 
   // Pointing from (2.0, 2.0, 1.3) toward (6.5, 2.0, 2.3)
@@ -416,6 +440,7 @@ test('duplicateLightFixture names copies sequentially, offsets X by 0.3m, and cl
     enabled: false,
     actionOverride: 'turn_on',
     clapCountOverride: 2,
+    beepPresetOverride: 'retro_arcade',
   };
 
   const copy1 = duplicateLightFixture(original, [original], 'l-2', 1);
@@ -428,8 +453,352 @@ test('duplicateLightFixture names copies sequentially, offsets X by 0.3m, and cl
   assert.equal(copy1.enabled, false);
   assert.equal(copy1.actionOverride, 'turn_on');
   assert.equal(copy1.clapCountOverride, 2);
+  assert.equal(copy1.beepPresetOverride, 'retro_arcade');
 
   const copy2 = duplicateLightFixture(original, [original, copy1], 'l-3', 2);
   assert.equal(copy2.name, 'Kitchen Bar (Copy 2)');
   assert.deepEqual(copy2.center, [2.723, 1.456, 2.4]);
+});
+
+test('FloorConfigSchema and CameraConfigSchema default snap, speaker, and finger-gun fields', () => {
+  const floor = FloorConfigSchema.parse({
+    floorId: 'test-floor',
+    name: 'Test Floor',
+    cameras: [
+      {
+        id: 'cam-1',
+        name: 'Wyze',
+        streamSecretRef: 'test-floor:cam-1',
+      },
+    ],
+  });
+  assert.equal(floor.audioTriggerMode, 'snaps_and_claps');
+  assert.equal(floor.audioSensitivity, 0.65);
+  assert.equal(floor.fingerGunFallback, true);
+  assert.equal(floor.speakerBeepPreset, 'classic');
+  assert.equal(floor.cameras[0].speakerBeepEnabled, true);
+});
+
+test('LightFixtureSchema defaults beepPresetOverride to null and accepts explicit presets', () => {
+  const lightDefault = LightFixtureSchema.parse({
+    id: 'l-def',
+    entityId: 'light.default',
+    center: [1, 2, 2.4],
+  });
+  assert.equal(lightDefault.beepPresetOverride, null);
+
+  const lightCustom = LightFixtureSchema.parse({
+    id: 'l-custom',
+    entityId: 'light.custom',
+    center: [1, 2, 2.4],
+    beepPresetOverride: 'sci_fi',
+  });
+  assert.equal(lightCustom.beepPresetOverride, 'sci_fi');
+});
+
+test('computeAdaptiveBlueprintGrid and formatScaleBarDistance scale smoothly to extreme zoom', () => {
+  for (const units of ['m', 'ft'] as const) {
+    for (const pxPerM of [4, 70, 500, 10000, 500000]) {
+      const grid = computeAdaptiveBlueprintGrid(pxPerM, units);
+      const majorPx = grid.majorStepM * pxPerM;
+      assert.ok(majorPx >= 50 && majorPx <= 250, `${units} @ ${pxPerM}px/m -> ${majorPx}px`);
+      assert.ok(grid.stepM > 0);
+      assert.ok(grid.majorEvery === 4 || grid.majorEvery === 5);
+    }
+  }
+  assert.equal(formatScaleBarDistance(1, 'm'), '1 m');
+  assert.equal(formatScaleBarDistance(0.05, 'm'), '5 cm');
+  assert.equal(formatScaleBarDistance(0.002, 'm'), '2 mm');
+  assert.equal(formatScaleBarDistance(0.0002, 'm'), '200 µm');
+  assert.equal(formatScaleBarDistance(2, 'ft'), '2 ft');
+  assert.equal(formatScaleBarDistance(0.25, 'ft'), '3 in');
+});
+
+test('wall thickness schema defaults, footprint polygon, and formatting behave accurately', () => {
+  const sample = FloorConfigSchema.parse(createSampleMainFloor());
+  assert.equal(sample.defaultWallThicknessM, DEFAULT_WALL_THICKNESS_M);
+  assert.equal(WallSegmentSchema.parse({ id: 'w-def', a: [0, 0], b: [2, 0] }).blocking, 'opaque');
+  assert.equal(resolveWallThicknessM({ kind: 'divider', thicknessM: 0.2 }, 0.12), 0);
+  assert.equal(resolveWallThicknessM({ kind: 'wall', thicknessM: null }, 0.12065), 0.12065);
+  assert.equal(resolveWallThicknessM({ kind: 'wall', thicknessM: 0.2032 }, 0.12065), 0.2032);
+
+  const poly = computeWallFootprintPolygon(
+    { a: [0, 0], b: [4, 0], kind: 'wall', thicknessM: 0.2 },
+    DEFAULT_WALL_THICKNESS_M,
+  );
+  assert.ok(poly);
+  assert.deepEqual(poly, [
+    [0, 0.1],
+    [4, 0.1],
+    [4, -0.1],
+    [0, -0.1],
+  ]);
+  assert.equal(computeWallFootprintPolygon({ a: [0, 0], b: [4, 0], kind: 'divider' }), null);
+  assert.equal(formatWallThickness(0.12065, 'ft'), '4.75"');
+  assert.equal(formatWallThickness(0.12065, 'm'), '0.121 m (4.75")');
+  assert.equal(formatWallThickness(0, 'm'), 'thin');
+});
+
+test('recordFloorHistory / undoFloorHistory / redoFloorHistory support adds and deletes', () => {
+  const base = createSampleMainFloor();
+  let hist = createFloorHistory();
+
+  // Add a wall
+  const addedWallFloor = {
+    ...base,
+    walls: [
+      ...base.walls,
+      {
+        id: 'w-extra',
+        a: [1, 1] as [number, number],
+        b: [3, 1] as [number, number],
+        kind: 'wall' as const,
+        blocking: 'opaque' as const,
+        heightM: null,
+        thicknessM: 0.2,
+      },
+    ],
+  };
+  hist = recordFloorHistory(hist, base);
+
+  // Delete a light
+  const deletedLightFloor = {
+    ...addedWallFloor,
+    lights: addedWallFloor.lights.slice(1),
+  };
+  hist = recordFloorHistory(hist, addedWallFloor);
+
+  // Undo delete light
+  const undo1 = undoFloorHistory(hist, deletedLightFloor);
+  assert.ok(undo1);
+  assert.equal(undo1.nextFloor.lights.length, base.lights.length);
+  assert.equal(undo1.nextFloor.walls.length, base.walls.length + 1);
+  hist = undo1.history;
+
+  // Undo add wall
+  const undo2 = undoFloorHistory(hist, undo1.nextFloor);
+  assert.ok(undo2);
+  assert.equal(undo2.nextFloor.walls.length, base.walls.length);
+  hist = undo2.history;
+
+  // Redo add wall and delete light
+  const redo1 = redoFloorHistory(hist, undo2.nextFloor);
+  assert.ok(redo1);
+  assert.equal(redo1.nextFloor.walls.length, base.walls.length + 1);
+  const redo2 = redoFloorHistory(redo1.history, redo1.nextFloor);
+  assert.ok(redo2);
+  assert.equal(redo2.nextFloor.lights.length, base.lights.length - 1);
+});
+
+test('rotateFloorPlan90 and rotateCalibrationExtrinsics90 preserve rigid geometry and projection', () => {
+  const base = createSampleMainFloor();
+  const sampleBoxFloor = {
+    ...base,
+    walls: [
+      { id: 'w-south', a: [0, 0] as [number, number], b: [5, 0] as [number, number], kind: 'wall' as const, blocking: 'opaque' as const, heightM: null },
+      { id: 'w-east', a: [5, 0] as [number, number], b: [5, 4] as [number, number], kind: 'wall' as const, blocking: 'opaque' as const, heightM: null },
+      { id: 'w-north', a: [5, 4] as [number, number], b: [0, 4] as [number, number], kind: 'wall' as const, blocking: 'opaque' as const, heightM: null },
+      { id: 'w-west', a: [0, 4] as [number, number], b: [0, 0] as [number, number], kind: 'wall' as const, blocking: 'opaque' as const, heightM: null },
+    ],
+    rooms: [],
+    lights: [
+      {
+        id: 'l-box',
+        name: 'Linear',
+        entityId: 'light.linear',
+        shape: 'box' as const,
+        center: [2.5, 3.0, 2.4] as [number, number, number],
+        size: [1.6, 0.2, 0.1] as [number, number, number],
+        enabled: true,
+        actionOverride: null,
+        clapCountOverride: null,
+        beepPresetOverride: null,
+      },
+    ],
+  };
+
+  // Clockwise: [0..5] x [0..4] -> [0..4] x [0..5]; North wall (y=4) moves to East (x=4)
+  const { floor: cw1, transform: tf1 } = rotateFloorPlan90(sampleBoxFloor, 'cw');
+  assert.deepEqual(cw1.walls[2].a, [4, 0]);
+  assert.deepEqual(cw1.walls[2].b, [4, 5]);
+  assert.deepEqual(cw1.lights[0].center, [3.0, 2.5, 2.4]);
+  assert.deepEqual(cw1.lights[0].size, [0.2, 1.6, 0.1]);
+
+  // 4x CW restores exact start
+  const cw2 = rotateFloorPlan90(cw1, 'cw').floor;
+  const cw3 = rotateFloorPlan90(cw2, 'cw').floor;
+  const cw4 = rotateFloorPlan90(cw3, 'cw').floor;
+  assert.deepEqual(cw4.walls, sampleBoxFloor.walls);
+  assert.deepEqual(cw4.lights[0].center, sampleBoxFloor.lights[0].center);
+  assert.deepEqual(cw4.lights[0].size, sampleBoxFloor.lights[0].size);
+
+  // CW then CCW restores exact start
+  const back = rotateFloorPlan90(cw1, 'ccw').floor;
+  assert.deepEqual(back.walls, sampleBoxFloor.walls);
+
+  // Camera projection invariance: R'*p' + t' === R*p + t and R'*c' + t' === 0
+  // Arbitrary orthonormal R (rotation around Z by 0.4 rad, X by 0.3 rad)
+  const cz = Math.cos(0.4);
+  const sz = Math.sin(0.4);
+  const cx = Math.cos(0.3);
+  const sx = Math.sin(0.3);
+  const R = [
+    [cz, -sz * cx, sz * sx],
+    [sz, cz * cx, -cz * sx],
+    [0, sx, cx],
+  ];
+  const camPos: [number, number, number] = [4.5, 3.5, 2.1];
+  const t: [number, number, number] = [
+    -(R[0][0] * camPos[0] + R[0][1] * camPos[1] + R[0][2] * camPos[2]),
+    -(R[1][0] * camPos[0] + R[1][1] * camPos[1] + R[1][2] * camPos[2]),
+    -(R[2][0] * camPos[0] + R[2][1] * camPos[1] + R[2][2] * camPos[2]),
+  ];
+  const cal: CalibrationProfile = {
+    calibrationId: 'cal-rot',
+    cameraId: 'cam-1',
+    roomId: base.floorId,
+    lensProfileId: null,
+    version: 1,
+    imageWidth: 1920,
+    imageHeight: 1080,
+    cameraMatrix: [[1000, 0, 960], [0, 1000, 540], [0, 0, 1]],
+    distCoeffs: [0, 0, 0, 0, 0],
+    distortionModel: 'plumb_bob',
+    intrinsicsRmsErrorPx: 0.2,
+    intrinsicsSampleCount: 10,
+    boardSpec: { squaresX: 7, squaresY: 5, squareLengthM: 0.12, markerLengthM: 0.09, dictionary: 'DICT_4X4_50' },
+    extrinsics: {
+      roomToCameraR: R,
+      roomToCameraT: t,
+      cameraPositionRoom: camPos,
+      cameraForwardRoom: [R[2][0], R[2][1], R[2][2]],
+      cameraUpRoom: [-R[1][0], -R[1][1], -R[1][2]],
+      reprojectionErrorPx: 0.5,
+      verifiedAt: '2026-01-01T00:00:00Z',
+    },
+    stale: false,
+    staleReason: null,
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  };
+
+  const rotCal = rotateCalibrationExtrinsics90(cal, tf1);
+  assert.ok(rotCal.extrinsics);
+  const Rp = rotCal.extrinsics.roomToCameraR;
+  const tp = rotCal.extrinsics.roomToCameraT;
+  const cRot = rotCal.extrinsics.cameraPositionRoom;
+
+  for (let i = 0; i < 3; i++) {
+    const optVal = Rp[i][0] * cRot[0] + Rp[i][1] * cRot[1] + Rp[i][2] * cRot[2] + tp[i];
+    assert.ok(Math.abs(optVal) < 1e-9, `optical center residual ${i}: ${optVal}`);
+  }
+
+  const pOrig: [number, number, number] = [2.5, 3.0, 2.4];
+  const pRot: [number, number, number] = [cw1.lights[0].center[0], cw1.lights[0].center[1], cw1.lights[0].center[2]];
+  for (let i = 0; i < 3; i++) {
+    const camOrig = R[i][0] * pOrig[0] + R[i][1] * pOrig[1] + R[i][2] * pOrig[2] + t[i];
+    const camRot = Rp[i][0] * pRot[0] + Rp[i][1] * pRot[1] + Rp[i][2] * pRot[2] + tp[i];
+    assert.ok(Math.abs(camOrig - camRot) < 1e-9, `projection mismatch ${i}: ${camOrig} vs ${camRot}`);
+  }
+});
+
+test('getWallSegmentCorners3d supports inward margin insets', () => {
+  const wall = { a: [0, 3] as [number, number], b: [4, 3] as [number, number], heightM: 2.5 };
+  const corners = getWallSegmentCorners3d(wall, 2.5, false, {
+    leftM: 0.5,
+    rightM: 1.0,
+    topM: 0.3,
+    bottomM: 0.4,
+  });
+  assert.deepEqual(corners, [
+    [0.5, 3, 2.2],
+    [3.0, 3, 2.2],
+    [3.0, 3, 0.4],
+    [0.5, 3, 0.4],
+  ]);
+
+  const flipped = getWallSegmentCorners3d(wall, 2.5, true, {
+    leftM: 0.5,
+    rightM: 1.0,
+    topM: 0.3,
+    bottomM: 0.4,
+  });
+  assert.deepEqual(flipped, [
+    [3.5, 3, 2.2],
+    [1.0, 3, 2.2],
+    [1.0, 3, 0.4],
+    [3.5, 3, 0.4],
+  ]);
+
+  assert.throws(() =>
+    getWallSegmentCorners3d(wall, 2.5, false, { leftM: 2.5, rightM: 1.6 }),
+  );
+});
+
+test('snapBlueprintPoint preserves off-grid right angles, aligns to corners, and snaps perpendicular to angled walls', () => {
+  const walls = [
+    { id: 'w1', a: [0, 0] as [number, number], b: [1.937, 0] as [number, number] },
+  ];
+
+  // 1. Vertical 90° N from off-grid 1.937m endpoint with 0.1m Grid Snap ON must keep x === 1.937
+  const vert = snapBlueprintPoint({
+    raw: [1.955, 2.42],
+    walls,
+    pxPerM: 100,
+    gridSnap: true,
+    orthoSnap: true,
+    gridStepM: 0.1,
+    anchor: [1.937, 0],
+  });
+  assert.deepEqual(vert.point, [1.937, 2.4]);
+  assert.equal(vert.snappedAngleLabel, '90° N');
+  assert.ok(vert.guides.some((g) => g.kind === 'cardinal_v'));
+
+  // 2. Horizontal 0° E toward x ≈ 1.94 aligns to corner (1.937, 0) while preserving y = 3.142
+  const horizAlign = snapBlueprintPoint({
+    raw: [1.945, 3.16],
+    walls,
+    pxPerM: 100,
+    gridSnap: true,
+    orthoSnap: true,
+    gridStepM: 0.1,
+    anchor: [0, 3.142],
+  });
+  assert.deepEqual(horizAlign.point, [1.937, 3.142]);
+  assert.ok(horizAlign.guides.some((g) => g.kind === 'cardinal_h'));
+  assert.ok(horizAlign.guides.some((g) => g.kind === 'align_x'));
+
+  // 3. With Grid Snap OFF and Ortho Align ON, lengths remain completely free while strictly 90°
+  const freeLen = snapBlueprintPoint({
+    raw: [1.945, 2.347],
+    walls,
+    pxPerM: 100,
+    gridSnap: false,
+    orthoSnap: true,
+    gridStepM: 0.1,
+    anchor: [1.937, 0],
+  });
+  assert.deepEqual(freeLen.point, [1.937, 2.347]);
+
+  // 4. Perpendicular 90° snap off an angled 30° wall from its endpoint
+  const angleRad = Math.PI / 6;
+  const angledEnd: [number, number] = [2 * Math.cos(angleRad), 2 * Math.sin(angleRad)];
+  const perpTarget: [number, number] = [
+    angledEnd[0] - 1.5 * Math.sin(angleRad) + 0.02,
+    angledEnd[1] + 1.5 * Math.cos(angleRad) - 0.01,
+  ];
+  const perpSnap = snapBlueprintPoint({
+    raw: perpTarget,
+    walls: [{ id: 'w-ang', a: [0, 0], b: angledEnd }],
+    pxPerM: 100,
+    gridSnap: false,
+    orthoSnap: true,
+    gridStepM: 0.1,
+    anchor: angledEnd,
+  });
+  assert.equal(perpSnap.snappedAngleLabel, '⊥ 90°');
+  const dot =
+    (perpSnap.point[0] - angledEnd[0]) * angledEnd[0] +
+    (perpSnap.point[1] - angledEnd[1]) * angledEnd[1];
+  assert.ok(Math.abs(dot) < 1e-2, `expected orthogonal dot ~0, got ${dot}`);
 });

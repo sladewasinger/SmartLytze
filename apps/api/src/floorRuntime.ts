@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   computeFloorBounds,
   selectPointingTarget,
+  type BeepSoundPreset,
   type CameraConfig,
   type FloorConfig,
   type TelemetryFrame,
@@ -235,6 +236,13 @@ export class FloorRuntimeManager {
     if (res.ok) {
       const st = (await res.json()) as VisionAudioState;
       this.latestAudioStates.set(cameraId, st);
+      const existingSession = this.activeSessions.get(floorId);
+      if (existingSession && existingSession.expiresAtMs > Date.now()) {
+        // Re-activating or manually triggering mid-session still resets window & plays wake cue
+        existingSession.activeCameraId = cameraId;
+        existingSession.expiresAtMs = Date.now() + floorEntry.floor.listenWindowSec * 1000;
+        this.playCameraSpeakerCue(floorEntry.floor, cameraId, 'wake');
+      }
       this.handleCameraTrigger(floorEntry.floor, cameraId, st);
     }
   }
@@ -363,6 +371,27 @@ export class FloorRuntimeManager {
       sessionToggledEntities: new Set(),
       arbitrationStatus: note,
     });
+    this.playCameraSpeakerCue(floor, winnerId, 'wake');
+  }
+
+  private playCameraSpeakerCue(
+    floor: FloorConfig,
+    cameraId: string,
+    cue: 'wake' | 'confirm' | 'timeout',
+    presetOverride?: BeepSoundPreset | null,
+  ): void {
+    const cam = floor.cameras.find((c) => c.id === cameraId);
+    if (!cam || cam.sourceType !== 'rtsp' || cam.speakerBeepEnabled === false) return;
+    const preset: BeepSoundPreset = presetOverride ?? floor.speakerBeepPreset ?? 'classic';
+    if (preset === 'silent') return;
+    void this.deps
+      .visionFetch(`/cameras/${encodeURIComponent(cameraId)}/speaker/beep`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(6000),
+        body: JSON.stringify({ cue, preset, asyncPlay: true }),
+      })
+      .catch(() => {});
   }
 
   private async consumeVisionAudio(cameraId: string): Promise<void> {
@@ -388,12 +417,20 @@ export class FloorRuntimeManager {
   private async callTelemetryStep(
     floor: FloorConfig,
     cam: CameraConfig,
+    triggered = false,
   ): Promise<{
     imageLandmarks: Array<[number, number, number]> | null;
     hipRelativeLandmarks: Array<[number, number, number]> | null;
     roomSpaceLandmarks: Array<[number, number, number]> | null;
     poseConfidence: number | null;
-    localizationMethod: 'floor_anchor' | 'pnp_fallback' | 'center_fallback' | 'simulated' | 'none';
+    localizationMethod:
+      | 'floor_anchor'
+      | 'pnp_fallback'
+      | 'upper_body_scale'
+      | 'hand_finger_gun'
+      | 'center_fallback'
+      | 'simulated'
+      | 'none';
     pointingRay: { origin: [number, number, number]; direction: [number, number, number] } | null;
     armDebug?: TelemetryFrame['armDebug'];
     activeClapCount?: number | null;
@@ -416,6 +453,8 @@ export class FloorRuntimeManager {
       calibration: cal,
       inferenceEnabled: true,
       clapGated: false,
+      triggered,
+      fingerGunFallback: floor.fingerGunFallback ?? true,
       minElbowAngleDeg: floor.minElbowAngleDeg,
       minForearmPitchDeg: floor.minForearmPitchDeg,
       minForearmLengthM: floor.minForearmLengthM,
@@ -443,7 +482,14 @@ export class FloorRuntimeManager {
       hipRelativeLandmarks: Array<[number, number, number]> | null;
       roomSpaceLandmarks: Array<[number, number, number]> | null;
       poseConfidence: number | null;
-      localizationMethod: 'floor_anchor' | 'pnp_fallback' | 'center_fallback' | 'simulated' | 'none';
+      localizationMethod:
+        | 'floor_anchor'
+        | 'pnp_fallback'
+        | 'upper_body_scale'
+        | 'hand_finger_gun'
+        | 'center_fallback'
+        | 'simulated'
+        | 'none';
       pointingRay: { origin: [number, number, number]; direction: [number, number, number] } | null;
       armDebug?: TelemetryFrame['armDebug'];
       activeClapCount?: number | null;
@@ -480,6 +526,9 @@ export class FloorRuntimeManager {
 
         // Expire completed clap session
         if (session && now >= session.expiresAtMs) {
+          if (session.sessionToggledEntities.size === 0) {
+            this.playCameraSpeakerCue(floor, session.activeCameraId, 'timeout');
+          }
           void this.consumeVisionAudio(session.activeCameraId);
           this.activeSessions.delete(floor.floorId);
         }
@@ -563,7 +612,7 @@ export class FloorRuntimeManager {
       return;
     }
 
-    const step = await this.callTelemetryStep(floor, cam);
+    const step = await this.callTelemetryStep(floor, cam, true);
     if (!step) return;
 
     // Pose fallback: if winning mic's camera sees no person for ~0.8s, hand off to next camera on floor
@@ -651,6 +700,14 @@ export class FloorRuntimeManager {
         }
 
         const evt = await this.deps.triggerHomeAssistantToggle(floor, selectedEntityId, actionMode);
+        if (evt.status === 'sent' || evt.dryRun) {
+          this.playCameraSpeakerCue(
+            floor,
+            session.activeCameraId,
+            'confirm',
+            targetLight?.beepPresetOverride,
+          );
+        }
         triggerStatus = evt.dryRun
           ? 'dry_run_toggled'
           : evt.status === 'sent'
@@ -704,7 +761,7 @@ export class FloorRuntimeManager {
     cam: CameraConfig,
     subs: FloorSubscriber[],
   ): Promise<void> {
-    const step = await this.callTelemetryStep(floor, cam);
+    const step = await this.callTelemetryStep(floor, cam, true);
     if (!step) return;
 
     const cal = cam.calibrationId ? this.deps.store.getCalibration(cam.calibrationId) : null;

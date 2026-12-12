@@ -1,26 +1,32 @@
 import { useEffect, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { Camera, Download, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
+import { Camera, ChevronDown, ChevronRight, Download, Plus, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
 import type {
   CalibrationProfile,
   CharucoBoardSpec,
   FloorConfig,
   LensProfile,
+  WallCornerInsets,
+  WallSegment,
   WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
 import {
   computeFloorBounds,
   computeWallSegmentBasis,
   computeWallSegmentBoardGeometry,
+  feetToMeters,
   findRoomForPoint,
   formatDistance,
+  getWallSegmentCorners3d,
+  metersToFeet,
 } from '@smartlytze/contracts';
 import { apiUrl } from '../api';
 import { NumberInput } from './NumberInput';
 
 /**
  * Given 4 normalized [0..1] image corners and a calibrated camera (K, distCoeffs),
- * undistorts the 4 corners, interpolates straight lines in undistorted camera space,
- * and re-distorts them back into pixel space so the SVG wall box curves with the lens.
+ * undistorts the 4 corners inside the lens's monotonic domain, interpolates straight
+ * lines in undistorted camera space, and re-distorts them back into pixel space so
+ * the SVG wall box curves with the lens without folding back near wide-angle rims.
  */
 function buildCurvedQuadSvgPoints(
   quad: Array<[number, number]>,
@@ -46,13 +52,39 @@ function buildCurvedQuadSvgPoints(
   const p2 = cal.distCoeffs[3] ?? 0;
   const k3 = cal.distCoeffs[4] ?? 0;
 
-  const undistort = (nx: number, ny: number): [number, number] => {
+  let rMax = 1.25;
+  for (let r = 0.05; r <= 1.35; r += 0.01) {
+    const r2 = r * r;
+    const radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+    const dradial = 1 + 3 * k1 * r2 + 5 * k2 * r2 * r2 + 7 * k3 * r2 * r2 * r2;
+    if (radial <= 0.15 || dradial <= 0.08) {
+      rMax = Math.max(0.35, r * 0.92);
+      break;
+    }
+  }
+  const r2Max = rMax * rMax;
+
+  const distortNorm = (x: number, y: number): [number, number] => {
+    const r2 = x * x + y * y;
+    const radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+    const xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x);
+    const yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
+    return [(fx * xd + cx) / w, (fy * yd + cy) / h];
+  };
+
+  const undistort = (nx: number, ny: number): { pt: [number, number]; ok: boolean } => {
     const x0 = (nx * w - cx) / fx;
     const y0 = (ny * h - cy) / fy;
     let x = x0;
     let y = y0;
-    for (let i = 0; i < 15; i++) {
-      const r2 = Math.min(x * x + y * y, 2.5);
+    for (let i = 0; i < 20; i++) {
+      let r2 = x * x + y * y;
+      if (r2 > r2Max) {
+        const scale = rMax / Math.sqrt(r2);
+        x *= scale;
+        y *= scale;
+        r2 = r2Max;
+      }
       const radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
       if (radial < 0.25) break;
       const dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x);
@@ -62,17 +94,14 @@ function buildCurvedQuadSvgPoints(
       x = 0.5 * x + 0.5 * nxNext;
       y = 0.5 * y + 0.5 * nyNext;
     }
-    return [x, y];
-  };
-
-  const distortToSvg = (x: number, y: number): [number, number] => {
-    const r2 = x * x + y * y;
-    const radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
-    const xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x);
-    const yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
-    const u = (fx * xd + cx) / w;
-    const v = (fy * yd + cy) / h;
-    return [u * 1000, v * 1000];
+    const [rx, ry] = distortNorm(x, y);
+    const roundTripErr = Math.hypot(rx - nx, ry - ny);
+    const ok =
+      Number.isFinite(x) &&
+      Number.isFinite(y) &&
+      x * x + y * y <= r2Max * 1.02 &&
+      roundTripErr <= 0.015;
+    return { pt: [x, y], ok };
   };
 
   const undistCorners = quad.map(([nx, ny]) => undistort(nx, ny));
@@ -80,16 +109,42 @@ function buildCurvedQuadSvgPoints(
   const out: string[] = [];
 
   for (let i = 0; i < 4; i++) {
-    const a = undistCorners[i];
-    const b = undistCorners[(i + 1) % 4];
+    const j = (i + 1) % 4;
+    const ca = undistCorners[i];
+    const cb = undistCorners[j];
+    const qa = quad[i];
+    const qb = quad[j];
+
+    if (!ca.ok || !cb.ok) {
+      out.push(`${(qa[0] * 1000).toFixed(1)},${(qa[1] * 1000).toFixed(1)}`);
+      continue;
+    }
+
+    const edgePts: Array<[number, number]> = [];
+    let edgeValid = true;
     for (let s = 0; s < steps; s++) {
       const t = s / steps;
-      const x = a[0] * (1 - t) + b[0] * t;
-      const y = a[1] * (1 - t) + b[1] * t;
-      const [sx, sy] = distortToSvg(x, y);
-      if (Number.isFinite(sx) && Number.isFinite(sy)) {
+      const x = ca.pt[0] * (1 - t) + cb.pt[0] * t;
+      const y = ca.pt[1] * (1 - t) + cb.pt[1] * t;
+      if (x * x + y * y > r2Max) {
+        edgeValid = false;
+        break;
+      }
+      const [u, v] = distortNorm(x, y);
+      if (!Number.isFinite(u) || !Number.isFinite(v) || u < -0.25 || u > 1.25 || v < -0.25 || v > 1.25) {
+        edgeValid = false;
+        break;
+      }
+      edgePts.push([u * 1000, v * 1000]);
+    }
+
+    if (edgeValid && edgePts.length === steps) {
+      for (const [sx, sy] of edgePts) {
         out.push(`${sx.toFixed(1)},${sy.toFixed(1)}`);
       }
+    } else {
+      out.push(`${(qa[0] * 1000).toFixed(1)},${(qa[1] * 1000).toFixed(1)}`);
+      out.push(`${((qa[0] * 0.5 + qb[0] * 0.5) * 1000).toFixed(1)},${((qa[1] * 0.5 + qb[1] * 0.5) * 1000).toFixed(1)}`);
     }
   }
   return out.join(' ');
@@ -117,6 +172,18 @@ interface Props {
   onChangeBoardSpec: (spec: CharucoBoardSpec) => void;
   wallRef: WallSegmentCalibrationRef | null;
   onChangeWallRef: (ref: WallSegmentCalibrationRef) => void;
+  pickingLandmark2d?: boolean;
+  onTogglePickingLandmark2d?: (active: boolean) => void;
+  pickedLandmark2d?: {
+    x: number;
+    y: number;
+    label: string;
+    defaultHeightM: number;
+    seq: number;
+  } | null;
+  onChangeLandmarksPreview?: (
+    items: Array<{ id: string; label: string; point3d: [number, number, number] }>,
+  ) => void;
   onCalibrationsUpdated: () => void;
 }
 
@@ -127,6 +194,20 @@ const DEFAULT_WALL_QUAD: Array<[number, number]> = [
   [0.2, 0.8],
 ];
 
+const DEFAULT_WALL_INSETS: WallCornerInsets = {
+  leftM: 0,
+  rightM: 0,
+  topM: 0,
+  bottomM: 0,
+};
+
+interface LandmarkItem {
+  id: string;
+  label: string;
+  point3d: [number, number, number];
+  imageNorm2d: [number, number];
+}
+
 export function CalibrationWizard({
   floor,
   selectedCameraId,
@@ -135,6 +216,10 @@ export function CalibrationWizard({
   onChangeBoardSpec,
   wallRef,
   onChangeWallRef,
+  pickingLandmark2d = false,
+  onTogglePickingLandmark2d,
+  pickedLandmark2d = null,
+  onChangeLandmarksPreview,
   onCalibrationsUpdated,
 }: Props) {
   const activeCam = floor.cameras.find((c) => c.id === selectedCameraId) ?? floor.cameras[0];
@@ -158,15 +243,91 @@ export function CalibrationWizard({
   const [lensProfiles, setLensProfiles] = useState<LensProfile[]>([]);
   const [selectedLensProfileId, setSelectedLensProfileId] = useState<string>('');
   const [newLensName, setNewLensName] = useState('Wyze Cam v3 1080p');
-  const [extMethod, setExtMethod] = useState<'corners' | 'board'>('corners');
+  const [extMethod, setExtMethod] = useState<'corners' | 'landmarks' | 'board'>('corners');
   const [snapUrl, setSnapUrl] = useState<string | null>(null);
   const [snapError, setSnapError] = useState(false);
   const [snapSize, setSnapSize] = useState<{ w: number; h: number }>({ w: 1920, h: 1080 });
   // Normalized [0..1] coords for [Top-Left, Top-Right, Bottom-Right, Bottom-Left]
   const [wallQuad, setWallQuad] = useState<Array<[number, number]>>(DEFAULT_WALL_QUAD);
+  const [wallInsetsM, setWallInsetsM] = useState<WallCornerInsets>(DEFAULT_WALL_INSETS);
+  const [showInsetsPanel, setShowInsetsPanel] = useState(false);
   const [clickStepIdx, setClickStepIdx] = useState<number | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
+  const [landmarks, setLandmarks] = useState<LandmarkItem[]>([]);
+  const [clickLandmarkIdx, setClickLandmarkIdx] = useState<number | null>(null);
+  const [draggingLandmarkIdx, setDraggingLandmarkIdx] = useState<number | null>(null);
+  const [quickAddPresetKey, setQuickAddPresetKey] = useState<string>('');
+  const [loupe, setLoupe] = useState<{
+    nx: number;
+    ny: number;
+    boxW: number;
+    boxH: number;
+    label: string;
+    accent: string;
+  } | null>(null);
+  const advanceOnPointerUpRef = useRef<'corner' | 'landmark' | null>(null);
+  const lastHandledPickSeqRef = useRef<number | null>(null);
   const svgOverlayRef = useRef<SVGSVGElement | null>(null);
+
+  const describeWall = (wall: WallSegment, idx: number, flipSide = false): string => {
+    if (wall.label && wall.label.trim()) return wall.label.trim();
+    const basis = computeWallSegmentBasis(wall, floor.defaultCeilingHeightM, flipSide);
+    const [nx, ny] = basis.normalIntoRoom;
+    let cardinal: string;
+    if (Math.abs(nx) > 0.35 && Math.abs(ny) > 0.35) {
+      cardinal = 'Angled Wall';
+    } else if (Math.abs(ny) >= Math.abs(nx)) {
+      cardinal = ny < 0 ? 'North Wall' : 'South Wall';
+    } else {
+      cardinal = nx < 0 ? 'East Wall' : 'West Wall';
+    }
+    const mx = (wall.a[0] + wall.b[0]) / 2;
+    const my = (wall.a[1] + wall.b[1]) / 2;
+    const room =
+      findRoomForPoint([mx + nx * 0.2, my + ny * 0.2], floor.rooms) ??
+      findRoomForPoint([mx - nx * 0.2, my - ny * 0.2], floor.rooms);
+    return room ? `${cardinal} of ${room.name}` : `${cardinal} #${idx + 1}`;
+  };
+
+  useEffect(() => {
+    if (!pickedLandmark2d || pickedLandmark2d.seq === lastHandledPickSeqRef.current) return;
+    lastHandledPickSeqRef.current = pickedLandmark2d.seq;
+    setExtMethod('landmarks');
+    setLandmarks((prev) => {
+      const count = prev.length;
+      const col = count % 4;
+      const row = Math.floor(count / 4);
+      const nx = Math.min(0.85, 0.2 + col * 0.2);
+      const ny = Math.min(0.85, 0.25 + row * 0.2);
+      return [
+        ...prev,
+        {
+          id: `lm-${pickedLandmark2d.seq}`,
+          label: pickedLandmark2d.label,
+          point3d: [
+            pickedLandmark2d.x,
+            pickedLandmark2d.y,
+            Number(pickedLandmark2d.defaultHeightM.toFixed(3)),
+          ],
+          imageNorm2d: [nx, ny],
+        },
+      ];
+    });
+  }, [pickedLandmark2d]);
+
+  useEffect(() => {
+    onChangeLandmarksPreview?.(
+      extMethod === 'landmarks'
+        ? landmarks.map(({ id, label, point3d }) => ({ id, label, point3d }))
+        : [],
+    );
+  }, [extMethod, landmarks, onChangeLandmarksPreview]);
+
+  useEffect(() => {
+    return () => {
+      onChangeLandmarksPreview?.([]);
+    };
+  }, [onChangeLandmarksPreview]);
 
   const [extPreviewB64, setExtPreviewB64] = useState<string | null>(null);
   const [extPreviewUrl, setExtPreviewUrl] = useState<string | null>(null);
@@ -220,7 +381,12 @@ export function CalibrationWizard({
     setSnapUrl(null);
     setSnapError(false);
     setWallQuad(DEFAULT_WALL_QUAD);
+    setWallInsetsM(DEFAULT_WALL_INSETS);
+    setShowInsetsPanel(false);
     setClickStepIdx(null);
+    setLandmarks([]);
+    setClickLandmarkIdx(null);
+    setDraggingLandmarkIdx(null);
     setExtPreviewB64(null);
     setExtPreviewUrl(null);
     setLastAttemptB64(null);
@@ -256,6 +422,29 @@ export function CalibrationWizard({
         ) {
           setWallQuad(assets.extrinsicsMeta.wallQuad);
         }
+        if (assets.extrinsicsMeta?.wallInsets) {
+          const ins = assets.extrinsicsMeta.wallInsets;
+          const safeDim = (val: unknown): number =>
+            typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : 0;
+          const nextInsets: WallCornerInsets = {
+            leftM: safeDim(ins.leftM),
+            rightM: safeDim(ins.rightM),
+            topM: safeDim(ins.topM),
+            bottomM: safeDim(ins.bottomM),
+          };
+          setWallInsetsM(nextInsets);
+          if (
+            nextInsets.leftM > 0 ||
+            nextInsets.rightM > 0 ||
+            nextInsets.topM > 0 ||
+            nextInsets.bottomM > 0
+          ) {
+            setShowInsetsPanel(true);
+          }
+        }
+        if (Array.isArray(assets.extrinsicsMeta?.landmarks)) {
+          setLandmarks(assets.extrinsicsMeta.landmarks as LandmarkItem[]);
+        }
         if (
           assets.extrinsicsMeta?.wallId &&
           assets.extrinsicsMeta.wallId !== wallRefState.current.wallId
@@ -266,7 +455,11 @@ export function CalibrationWizard({
             flipSide: Boolean(assets.extrinsicsMeta.flipSide),
           });
         }
-        if (assets.extrinsicsMeta?.method === 'corners' || assets.extrinsicsMeta?.method === 'board') {
+        if (
+          assets.extrinsicsMeta?.method === 'corners' ||
+          assets.extrinsicsMeta?.method === 'landmarks' ||
+          assets.extrinsicsMeta?.method === 'board'
+        ) {
           setExtMethod(assets.extrinsicsMeta.method);
         }
       })
@@ -689,24 +882,79 @@ export function CalibrationWizard({
     setSnapUrl(apiUrl(`/api/cameras/${encodeURIComponent(activeCam.id)}/frame.jpg?overlay=none&t=${Date.now()}`));
   };
 
-  const getNormalizedPointer = (e: ReactPointerEvent<SVGSVGElement>): [number, number] | null => {
+  const getPointerWithBox = (
+    e: ReactPointerEvent<SVGSVGElement>,
+  ): { nx: number; ny: number; boxW: number; boxH: number } | null => {
     const svg = svgOverlayRef.current;
     if (!svg) return null;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    return [nx, ny];
+    return { nx, ny, boxW: rect.width, boxH: rect.height };
   };
 
   const handleSvgPointerDown = (e: ReactPointerEvent<SVGSVGElement>) => {
-    const pt = getNormalizedPointer(e);
-    if (!pt) return;
+    e.preventDefault();
+    const p = getPointerWithBox(e);
+    if (!p) return;
+    const pt: [number, number] = [p.nx, p.ny];
 
-    // If user is in sequential click-all-4 mode, place the next corner directly
+    if (extMethod === 'landmarks') {
+      if (clickLandmarkIdx !== null && landmarks[clickLandmarkIdx]) {
+        const targetIdx = clickLandmarkIdx;
+        setLandmarks((prev) =>
+          prev.map((lm, idx) => (idx === targetIdx ? { ...lm, imageNorm2d: pt } : lm)),
+        );
+        setDraggingLandmarkIdx(targetIdx);
+        advanceOnPointerUpRef.current = 'landmark';
+        setLoupe({
+          ...p,
+          label: `#${targetIdx + 1} ${landmarks[targetIdx].label.slice(0, 14)}`,
+          accent: '#f59e0b',
+        });
+        (e.currentTarget as Element).setPointerCapture(e.pointerId);
+        return;
+      }
+
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      landmarks.forEach((lm, idx) => {
+        const d = Math.hypot(lm.imageNorm2d[0] - pt[0], lm.imageNorm2d[1] - pt[1]);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = idx;
+        }
+      });
+      if (bestIdx < 0 || bestDist > 0.1) return;
+      advanceOnPointerUpRef.current = null;
+      setDraggingLandmarkIdx(bestIdx);
+      setLandmarks((prev) =>
+        prev.map((lm, idx) => (idx === bestIdx ? { ...lm, imageNorm2d: pt } : lm)),
+      );
+      setLoupe({
+        ...p,
+        label: `#${bestIdx + 1} ${landmarks[bestIdx].label.slice(0, 14)}`,
+        accent: '#f59e0b',
+      });
+      (e.currentTarget as Element).setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const cornerLabels = ['1 TL', '2 TR', '3 BR', '4 BL'];
+
+    // If user is in sequential click-all-4 mode, place and allow fine-nudging under loupe until release
     if (clickStepIdx !== null) {
-      setWallQuad((prev) => prev.map((c, idx) => (idx === clickStepIdx ? pt : c)));
-      setClickStepIdx((prev) => (prev === null || prev >= 3 ? null : prev + 1));
+      const targetIdx = clickStepIdx;
+      setWallQuad((prev) => prev.map((c, idx) => (idx === targetIdx ? pt : c)));
+      setDraggingCorner(targetIdx);
+      advanceOnPointerUpRef.current = 'corner';
+      setLoupe({
+        ...p,
+        label: cornerLabels[targetIdx] ?? `#${targetIdx + 1}`,
+        accent: '#38bdf8',
+      });
+      (e.currentTarget as Element).setPointerCapture(e.pointerId);
       return;
     }
 
@@ -721,20 +969,165 @@ export function CalibrationWizard({
       }
     });
     if (bestDist > 0.12) return;
+    advanceOnPointerUpRef.current = null;
     setDraggingCorner(bestIdx);
     setWallQuad((prev) => prev.map((c, idx) => (idx === bestIdx ? pt : c)));
+    setLoupe({
+      ...p,
+      label: cornerLabels[bestIdx] ?? `#${bestIdx + 1}`,
+      accent: '#38bdf8',
+    });
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
   };
 
   const handleSvgPointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
-    if (draggingCorner === null) return;
-    const pt = getNormalizedPointer(e);
-    if (!pt) return;
-    setWallQuad((prev) => prev.map((c, idx) => (idx === draggingCorner ? pt : c)));
+    const p = getPointerWithBox(e);
+    if (!p) return;
+    const pt: [number, number] = [p.nx, p.ny];
+
+    if (extMethod === 'landmarks') {
+      if (draggingLandmarkIdx !== null) {
+        setLandmarks((prev) =>
+          prev.map((lm, idx) => (idx === draggingLandmarkIdx ? { ...lm, imageNorm2d: pt } : lm)),
+        );
+        const lm = landmarks[draggingLandmarkIdx];
+        setLoupe({
+          ...p,
+          label: lm ? `#${draggingLandmarkIdx + 1} ${lm.label.slice(0, 14)}` : `#${draggingLandmarkIdx + 1}`,
+          accent: '#f59e0b',
+        });
+        return;
+      }
+      if (e.pointerType === 'mouse' && clickLandmarkIdx !== null && landmarks[clickLandmarkIdx]) {
+        setLoupe({
+          ...p,
+          label: `#${clickLandmarkIdx + 1} ${landmarks[clickLandmarkIdx].label.slice(0, 14)}`,
+          accent: '#f59e0b',
+        });
+      }
+      return;
+    }
+
+    const cornerLabels = ['1 TL', '2 TR', '3 BR', '4 BL'];
+    if (draggingCorner !== null) {
+      setWallQuad((prev) => prev.map((c, idx) => (idx === draggingCorner ? pt : c)));
+      setLoupe({
+        ...p,
+        label: cornerLabels[draggingCorner] ?? `#${draggingCorner + 1}`,
+        accent: '#38bdf8',
+      });
+      return;
+    }
+    if (e.pointerType === 'mouse' && clickStepIdx !== null) {
+      setLoupe({
+        ...p,
+        label: cornerLabels[clickStepIdx] ?? `#${clickStepIdx + 1}`,
+        accent: '#38bdf8',
+      });
+    }
   };
 
   const handleSvgPointerUp = () => {
     setDraggingCorner(null);
+    setDraggingLandmarkIdx(null);
+    setLoupe(null);
+    if (advanceOnPointerUpRef.current === 'corner') {
+      setClickStepIdx((prev) => (prev === null || prev >= 3 ? null : prev + 1));
+    } else if (advanceOnPointerUpRef.current === 'landmark') {
+      setClickLandmarkIdx((prev) =>
+        prev === null || prev + 1 >= landmarks.length ? null : prev + 1,
+      );
+    }
+    advanceOnPointerUpRef.current = null;
+  };
+
+  const handleSvgPointerLeave = () => {
+    if (draggingCorner === null && draggingLandmarkIdx === null) {
+      setLoupe(null);
+    }
+  };
+
+  const renderSnapshotLoupe = () => {
+    if (!loupe || !snapUrl) return null;
+    const L = 136;
+    const Z = 3.5;
+    const imgW = loupe.boxW * Z;
+    const imgH = loupe.boxH * Z;
+    const preferredTop = loupe.ny * loupe.boxH - L - 48;
+    const nearTop = preferredTop < -24;
+    const left = nearTop
+      ? loupe.nx > 0.5
+        ? 10
+        : Math.max(10, loupe.boxW - L - 10)
+      : Math.max(6, Math.min(loupe.boxW - L - 6, loupe.nx * loupe.boxW - L / 2));
+    const top = nearTop ? 10 : preferredTop;
+
+    return (
+      <div
+        style={{
+          position: 'absolute',
+          left,
+          top,
+          width: L,
+          height: L,
+          borderRadius: '50%',
+          overflow: 'hidden',
+          pointerEvents: 'none',
+          zIndex: 30,
+          background: '#070b12',
+          border: `3px solid ${loupe.accent}`,
+          boxShadow: '0 10px 28px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(15, 23, 42, 0.9)',
+        }}
+      >
+        <img
+          src={snapUrl}
+          alt=""
+          draggable={false}
+          style={{
+            position: 'absolute',
+            width: imgW,
+            height: imgH,
+            maxWidth: 'none',
+            left: L / 2 - loupe.nx * imgW,
+            top: L / 2 - loupe.ny * imgH,
+            userSelect: 'none',
+          }}
+        />
+        <svg
+          width={L}
+          height={L}
+          viewBox={`0 0 ${L} ${L}`}
+          style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}
+        >
+          <line x1={0} y1={L / 2} x2={L / 2 - 8} y2={L / 2} stroke="#070b12" strokeWidth={3} />
+          <line x1={L / 2 + 8} y1={L / 2} x2={L} y2={L / 2} stroke="#070b12" strokeWidth={3} />
+          <line x1={L / 2} y1={0} x2={L / 2} y2={L / 2 - 8} stroke="#070b12" strokeWidth={3} />
+          <line x1={L / 2} y1={L / 2 + 8} x2={L / 2} y2={L} stroke="#070b12" strokeWidth={3} />
+          <line x1={0} y1={L / 2} x2={L / 2 - 8} y2={L / 2} stroke="#ffffff" strokeWidth={1.5} />
+          <line x1={L / 2 + 8} y1={L / 2} x2={L} y2={L / 2} stroke="#ffffff" strokeWidth={1.5} />
+          <line x1={L / 2} y1={0} x2={L / 2} y2={L / 2 - 8} stroke="#ffffff" strokeWidth={1.5} />
+          <line x1={L / 2} y1={L / 2 + 8} x2={L / 2} y2={L} stroke="#ffffff" strokeWidth={1.5} />
+          <circle cx={L / 2} cy={L / 2} r={8} fill="none" stroke={loupe.accent} strokeWidth={2} />
+        </svg>
+        <div
+          style={{
+            position: 'absolute',
+            bottom: 6,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            padding: '2px 7px',
+            borderRadius: 999,
+            background: 'rgba(7, 11, 18, 0.86)',
+            color: '#f8fafc',
+            fontSize: 10,
+            fontWeight: 700,
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {loupe.label} • 3.5×
+        </div>
+      </div>
+    );
   };
 
   const handleSolveFromWallCorners = async () => {
@@ -759,6 +1152,7 @@ export function CalibrationWizard({
           wallId: activeWallRef.wallId,
           flipSide: activeWallRef.flipSide,
           imagePoints2d,
+          insets: wallInsetsM,
         }),
       });
       const data = await res.json();
@@ -767,6 +1161,47 @@ export function CalibrationWizard({
       onCalibrationsUpdated();
       setMessage(
         `Camera located at (${data.profile.extrinsics.cameraPositionRoom.join(', ')})m (fit error ${data.profile.extrinsics.reprojectionErrorPx} px).`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSolveFromLandmarks = async () => {
+    if (!activeCam || !activeCal || landmarks.length < 4) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const fullW = activeCal.imageWidth || snapSize.w;
+      const fullH = activeCal.imageHeight || snapSize.h;
+      const correspondences = landmarks.map((lm) => ({
+        id: lm.id,
+        label: lm.label.trim() || 'Landmark',
+        point3d: lm.point3d,
+        imagePoint2d: [
+          Number((lm.imageNorm2d[0] * fullW).toFixed(2)),
+          Number((lm.imageNorm2d[1] * fullH).toFixed(2)),
+        ] as [number, number],
+      }));
+      const res = await fetch(apiUrl('/api/calibration/extrinsics/solve-custom-points'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          floorId: floor.floorId,
+          cameraId: activeCam.id,
+          calibrationId: activeCal.calibrationId,
+          correspondences,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail ?? JSON.stringify(data.error ?? data));
+      setExtPreviewB64(data.previewJpegB64);
+      onCalibrationsUpdated();
+      setMessage(
+        `Camera located from ${landmarks.length} landmarks at (${data.profile.extrinsics.cameraPositionRoom.join(', ')})m (fit error ${data.profile.extrinsics.reprojectionErrorPx} px).`,
       );
     } catch (err) {
       setError(String(err));
@@ -1118,185 +1553,739 @@ export function CalibrationWizard({
           <button
             type="button"
             className={`seg-btn ${extMethod === 'corners' ? 'active' : ''}`}
-            onClick={() => setExtMethod('corners')}
+            onClick={() => {
+              setClickLandmarkIdx(null);
+              setExtMethod('corners');
+            }}
           >
-            Click 4 Wall Corners (Easy)
+            Wall Rectangle (4 Corners)
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${extMethod === 'landmarks' ? 'active' : ''}`}
+            onClick={() => {
+              setClickStepIdx(null);
+              setExtMethod('landmarks');
+            }}
+          >
+            3D Landmarks (4+)
           </button>
           <button
             type="button"
             className={`seg-btn ${extMethod === 'board' ? 'active' : ''}`}
-            onClick={() => setExtMethod('board')}
+            onClick={() => {
+              setClickStepIdx(null);
+              setClickLandmarkIdx(null);
+              setExtMethod('board');
+            }}
           >
             ChArUco Board
           </button>
         </div>
 
-        <div className="row" style={{ alignItems: 'flex-end' }}>
-          <label className="field" style={{ flex: 1, minWidth: 180 }}>
-            Calibration Wall (or click any wall in the 2D Blueprint)
-            <select
-              value={activeWallRef.wallId}
-              onChange={(e) =>
+        {extMethod !== 'landmarks' && (
+          <div className="row" style={{ alignItems: 'flex-end' }}>
+            <label className="field" style={{ flex: 1, minWidth: 180 }}>
+              Calibration Wall (or click any wall in the 2D Blueprint)
+              <select
+                value={activeWallRef.wallId}
+                onChange={(e) =>
+                  onChangeWallRef({
+                    ...activeWallRef,
+                    wallId: e.target.value,
+                  })
+                }
+              >
+                {physicalWalls.length === 0 && <option value="">No walls on floorplan yet</option>}
+                {physicalWalls.map((w, idx) => {
+                  const len = Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]);
+                  const flip = activeWallRef.wallId === w.id ? activeWallRef.flipSide : false;
+                  const wallLabel = describeWall(w, idx, flip);
+                  return (
+                    <option key={w.id} value={w.id}>
+                      {wallLabel} ({formatDistance(len, floor.units)})
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="btn"
+              style={{ flexShrink: 0 }}
+              disabled={!selectedWall}
+              onClick={() =>
                 onChangeWallRef({
                   ...activeWallRef,
-                  wallId: e.target.value,
+                  flipSide: !activeWallRef.flipSide,
                 })
               }
+              title="Flip which side of the wall faces the camera (green arrow on 2D Blueprint)"
             >
-              {physicalWalls.length === 0 && <option value="">No walls on floorplan yet</option>}
-              {physicalWalls.map((w, idx) => {
-                const len = Math.hypot(w.b[0] - w.a[0], w.b[1] - w.a[1]);
-                const basis = computeWallSegmentBasis(
-                  w,
-                  floor.defaultCeilingHeightM,
-                  activeWallRef.wallId === w.id ? activeWallRef.flipSide : false,
-                );
-                const mid: [number, number] = [
-                  (w.a[0] + w.b[0]) / 2 + basis.normalIntoRoom[0] * 0.2,
-                  (w.a[1] + w.b[1]) / 2 + basis.normalIntoRoom[1] * 0.2,
-                ];
-                const room = findRoomForPoint(mid, floor.rooms);
-                return (
-                  <option key={w.id} value={w.id}>
-                    {w.label || `Wall ${idx + 1}`} ({formatDistance(len, floor.units)}
-                    {room ? ` • facing ${room.name}` : ''})
-                  </option>
-                );
-              })}
-            </select>
-          </label>
-          <button
-            type="button"
-            className="btn"
-            style={{ flexShrink: 0 }}
-            disabled={!selectedWall}
-            onClick={() =>
-              onChangeWallRef({
-                ...activeWallRef,
-                flipSide: !activeWallRef.flipSide,
-              })
-            }
-            title="Flip which side of the wall faces the camera (green arrow on 2D Blueprint)"
-          >
-            Flip Side {activeWallRef.flipSide ? '(B→A)' : '(A→B)'}
-          </button>
-        </div>
+              Flip Side {activeWallRef.flipSide ? '(B→A)' : '(A→B)'}
+            </button>
+          </div>
+        )}
 
-        {extMethod === 'corners' ? (
-          <>
-            <div className="muted">
-              Grab a snapshot of the room, then drag the 4 numbered corners onto that wall&apos;s{' '}
-              <b>1: Top-Left</b>, <b>2: Top-Right</b>, <b>3: Bottom-Right</b>, and{' '}
-              <b>4: Bottom-Left</b> corners (or click <b>Click 1→4 in Order</b>).
-            </div>
+        {extMethod === 'corners' ? (() => {
+          const toDispLen = (m: number): number => (floor.units === 'ft' ? metersToFeet(m) : m);
+          const fromDispLen = (v: number): number => (floor.units === 'ft' ? feetToMeters(v) : v);
+          const hasAnyInset =
+            wallInsetsM.leftM > 0 ||
+            wallInsetsM.rightM > 0 ||
+            wallInsetsM.topM > 0 ||
+            wallInsetsM.bottomM > 0;
+          const hasNearEdgeCorner = wallQuad.some(
+            ([nx, ny]) => nx < 0.05 || nx > 0.95 || ny < 0.05 || ny > 0.95,
+          );
+          const wallLenM = selectedWall
+            ? Math.hypot(selectedWall.b[0] - selectedWall.a[0], selectedWall.b[1] - selectedWall.a[1])
+            : 0;
+          const wallHeightM = selectedWall?.heightM ?? floor.defaultCeilingHeightM;
+          const targetW = Math.max(0, wallLenM - wallInsetsM.leftM - wallInsetsM.rightM);
+          const targetH = Math.max(0, wallHeightM - wallInsetsM.topM - wallInsetsM.bottomM);
+          const insetValid =
+            !selectedWall ||
+            (wallInsetsM.leftM + wallInsetsM.rightM < wallLenM - 1e-3 &&
+              wallInsetsM.topM + wallInsetsM.bottomM < wallHeightM - 1e-3);
 
-            <div className="row">
-              <button className="btn" onClick={handleGrabWallSnapshot}>
-                <Camera size={14} /> {snapUrl ? 'Refresh Snapshot' : 'Grab Snapshot'}
-              </button>
-              <button
-                className={`btn ${clickStepIdx !== null ? 'primary' : ''}`}
-                disabled={!snapUrl}
-                onClick={() => setClickStepIdx(clickStepIdx !== null ? null : 0)}
-              >
-                {clickStepIdx !== null
-                  ? `Click corner #${clickStepIdx + 1} (${['Top-Left', 'Top-Right', 'Bottom-Right', 'Bottom-Left'][clickStepIdx]})`
-                  : 'Click 1→4 in Order'}
-              </button>
-              <button
-                className="btn primary"
-                disabled={busy || !activeCal || !snapUrl || snapError}
-                onClick={() => void handleSolveFromWallCorners()}
-              >
-                Locate Camera from 4 Corners
-              </button>
-            </div>
+          return (
+            <>
+              <div className="muted">
+                Click a wall directly on the <b>2D Blueprint</b> (or pick it above), grab a snapshot,
+                then drag dots <b>1–4</b> onto that wall&apos;s {hasAnyInset ? 'inset ' : ''}
+                <b>1: Top-Left</b>, <b>2: Top-Right</b>, <b>3: Bottom-Right</b>, and{' '}
+                <b>4: Bottom-Left</b> corners (a zoomed magnifying loupe pops up as you drag).
+              </div>
 
-            {snapError && (
-              <div className="pill err">Could not load camera snapshot — check that the camera stream is online and click Refresh Snapshot.</div>
-            )}
+              <div className="row">
+                <button className="btn" onClick={handleGrabWallSnapshot}>
+                  <Camera size={14} /> {snapUrl ? 'Refresh Snapshot' : 'Grab Snapshot'}
+                </button>
+                <button
+                  className={`btn ${clickStepIdx !== null ? 'primary' : ''}`}
+                  disabled={!snapUrl}
+                  onClick={() => setClickStepIdx(clickStepIdx !== null ? null : 0)}
+                >
+                  {clickStepIdx !== null
+                    ? `Click corner #${clickStepIdx + 1} (${['Top-Left', 'Top-Right', 'Bottom-Right', 'Bottom-Left'][clickStepIdx]})`
+                    : 'Click 1→4 in Order'}
+                </button>
+                <button
+                  className="btn primary"
+                  disabled={busy || !activeCal || !snapUrl || snapError || !insetValid}
+                  onClick={() => void handleSolveFromWallCorners()}
+                >
+                  Locate Camera from 4 Corners
+                </button>
+              </div>
 
-            {snapUrl && !snapError && (
               <div
                 style={{
-                  position: 'relative',
-                  width: '100%',
-                  borderRadius: 8,
-                  overflow: 'hidden',
                   border: '1px solid var(--border)',
-                  touchAction: 'none',
+                  borderRadius: 8,
+                  padding: '8px 10px',
+                  background: 'rgba(15, 23, 42, 0.35)',
                 }}
               >
-                <img
-                  src={snapUrl}
-                  alt="Room wall snapshot"
-                  style={{ width: '100%', display: 'block', userSelect: 'none' }}
-                  draggable={false}
-                  onError={() => setSnapError(true)}
-                  onLoad={(e) => {
-                    setSnapError(false);
-                    const img = e.currentTarget;
-                    if (img.naturalWidth > 0) {
-                      setSnapSize({ w: img.naturalWidth, h: img.naturalHeight });
-                    }
-                  }}
-                />
-                <svg
-                  ref={svgOverlayRef}
-                  viewBox="0 0 1000 1000"
-                  preserveAspectRatio="none"
-                  style={{
-                    position: 'absolute',
-                    inset: 0,
-                    width: '100%',
-                    height: '100%',
-                    cursor: clickStepIdx !== null ? 'crosshair' : 'grab',
-                  }}
-                  onPointerDown={handleSvgPointerDown}
-                  onPointerMove={handleSvgPointerMove}
-                  onPointerUp={handleSvgPointerUp}
-                  onPointerCancel={handleSvgPointerUp}
-                >
-                  <polygon
-                    points={buildCurvedQuadSvgPoints(wallQuad, activeCal)}
-                    fill="rgba(56, 189, 248, 0.16)"
-                    stroke="#38bdf8"
-                    strokeWidth="4"
-                  />
-                  {wallQuad.map(([x, y], idx) => {
-                    const labels = ['1 TL', '2 TR', '3 BR', '4 BL'];
-                    const isNext = clickStepIdx === idx;
-                    return (
-                      <g key={idx}>
-                        <circle
-                          cx={x * 1000}
-                          cy={y * 1000}
-                          r={isNext ? 22 : 17}
-                          fill={isNext ? '#22c55e' : '#0284c7'}
-                          stroke="#ffffff"
-                          strokeWidth="3"
+                <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: '4px 8px', fontSize: 12 }}
+                    onClick={() => setShowInsetsPanel((v) => !v)}
+                  >
+                    {showInsetsPanel ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    Wall Margin Insets (Window / Partial Wall / Blocked Corner)
+                    {hasAnyInset && (
+                      <span
+                        className="pill ok"
+                        style={{ marginLeft: 6, padding: '1px 6px', fontSize: 11 }}
+                      >
+                        Active
+                      </span>
+                    )}
+                  </button>
+                  {hasAnyInset && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: '4px 8px', fontSize: 12 }}
+                      onClick={() => setWallInsetsM(DEFAULT_WALL_INSETS)}
+                    >
+                      Reset to Full Wall
+                    </button>
+                  )}
+                </div>
+
+                {showInsetsPanel && (
+                  <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div className="muted" style={{ fontSize: 12, lineHeight: 1.45 }}>
+                      <b>Window / Blocked Corner Trick:</b> Don&apos;t guess corners hidden behind
+                      furniture or cut off by the camera edge. Measure how far a clearly visible
+                      rectangle on that wall (such as a <b>window frame</b>, doorway, or visible wall
+                      section) sits from each true wall edge — <b>Left</b>, <b>Right</b>,{' '}
+                      <b>Top (ceiling)</b>, and <b>Bottom (floor)</b> — enter those offsets below,
+                      then place dots <b>1–4</b> on the 4 corners of that window or partial wall.
+                    </div>
+                    <div className="grid-4" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8 }}>
+                      <label className="field">
+                        Left Inset ({floor.units})
+                        <NumberInput
+                          min={0}
+                          max={30}
+                          decimals={3}
+                          value={toDispLen(wallInsetsM.leftM)}
+                          onChange={(v) =>
+                            setWallInsetsM((prev) => ({
+                              ...prev,
+                              leftM: Math.max(0, fromDispLen(v)),
+                            }))
+                          }
                         />
-                        <text
-                          x={x * 1000}
-                          y={y * 1000 - 24}
-                          textAnchor="middle"
-                          fill="#ffffff"
-                          fontSize="26"
-                          fontWeight="700"
-                          stroke="#0b0f17"
-                          strokeWidth="6"
-                          paintOrder="stroke"
-                        >
-                          {labels[idx]}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </svg>
+                      </label>
+                      <label className="field">
+                        Right Inset ({floor.units})
+                        <NumberInput
+                          min={0}
+                          max={30}
+                          decimals={3}
+                          value={toDispLen(wallInsetsM.rightM)}
+                          onChange={(v) =>
+                            setWallInsetsM((prev) => ({
+                              ...prev,
+                              rightM: Math.max(0, fromDispLen(v)),
+                            }))
+                          }
+                        />
+                      </label>
+                      <label className="field">
+                        Top Inset ({floor.units})
+                        <NumberInput
+                          min={0}
+                          max={15}
+                          decimals={3}
+                          value={toDispLen(wallInsetsM.topM)}
+                          onChange={(v) =>
+                            setWallInsetsM((prev) => ({
+                              ...prev,
+                              topM: Math.max(0, fromDispLen(v)),
+                            }))
+                          }
+                        />
+                      </label>
+                      <label className="field">
+                        Bottom Inset ({floor.units})
+                        <NumberInput
+                          min={0}
+                          max={15}
+                          decimals={3}
+                          value={toDispLen(wallInsetsM.bottomM)}
+                          onChange={(v) =>
+                            setWallInsetsM((prev) => ({
+                              ...prev,
+                              bottomM: Math.max(0, fromDispLen(v)),
+                            }))
+                          }
+                        />
+                      </label>
+                    </div>
+                    {selectedWall && (
+                      <div className="mono" style={{ fontSize: 12 }}>
+                        {insetValid
+                          ? `Target rectangle: ${formatDistance(targetW, floor.units)} wide × ${formatDistance(targetH, floor.units)} high`
+                          : 'Insets exceed wall dimensions — reduce insets so width and height remain positive.'}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-            )}
-          </>
-        ) : (
+
+              {snapError && (
+                <div className="pill err">Could not load camera snapshot — check that the camera stream is online and click Refresh Snapshot.</div>
+              )}
+
+              {snapUrl && !snapError && (
+                <div
+                  style={{
+                    position: 'relative',
+                    width: '100%',
+                    userSelect: 'none',
+                    WebkitUserSelect: 'none',
+                  }}
+                >
+                  <div
+                    onDragStart={(e) => e.preventDefault()}
+                    style={{
+                      position: 'relative',
+                      width: '100%',
+                      borderRadius: 8,
+                      overflow: 'hidden',
+                      border: '1px solid var(--border)',
+                      touchAction: 'none',
+                      userSelect: 'none',
+                      WebkitUserSelect: 'none',
+                    }}
+                  >
+                    <img
+                      src={snapUrl}
+                      alt="Room wall snapshot"
+                      onDragStart={(e) => e.preventDefault()}
+                      style={{
+                        width: '100%',
+                        display: 'block',
+                        userSelect: 'none',
+                        WebkitUserSelect: 'none',
+                        pointerEvents: 'none',
+                      }}
+                      draggable={false}
+                      onError={() => setSnapError(true)}
+                      onLoad={(e) => {
+                        setSnapError(false);
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0) {
+                          setSnapSize({ w: img.naturalWidth, h: img.naturalHeight });
+                        }
+                      }}
+                    />
+                    <svg
+                      ref={svgOverlayRef}
+                      viewBox="0 0 1000 1000"
+                      preserveAspectRatio="none"
+                      onDragStart={(e) => e.preventDefault()}
+                      style={{
+                        position: 'absolute',
+                        inset: 0,
+                        width: '100%',
+                        height: '100%',
+                        cursor: clickStepIdx !== null ? 'crosshair' : 'grab',
+                        userSelect: 'none',
+                        WebkitUserSelect: 'none',
+                      }}
+                      onPointerDown={handleSvgPointerDown}
+                      onPointerMove={handleSvgPointerMove}
+                      onPointerUp={handleSvgPointerUp}
+                      onPointerCancel={handleSvgPointerUp}
+                      onPointerLeave={handleSvgPointerLeave}
+                    >
+                      <polygon
+                        points={buildCurvedQuadSvgPoints(wallQuad, activeCal)}
+                        fill="rgba(56, 189, 248, 0.16)"
+                        stroke="#38bdf8"
+                        strokeWidth="4"
+                      />
+                      {wallQuad.map(([x, y], idx) => {
+                        const labels = ['1 TL', '2 TR', '3 BR', '4 BL'];
+                        const isNext = clickStepIdx === idx;
+                        return (
+                          <g key={idx}>
+                            <circle
+                              cx={x * 1000}
+                              cy={y * 1000}
+                              r={isNext ? 22 : 17}
+                              fill={isNext ? '#22c55e' : '#0284c7'}
+                              stroke="#ffffff"
+                              strokeWidth="3"
+                            />
+                            <text
+                              x={x * 1000}
+                              y={y * 1000 - 24}
+                              textAnchor="middle"
+                              fill="#ffffff"
+                              fontSize="26"
+                              fontWeight="700"
+                              stroke="#0b0f17"
+                              strokeWidth="6"
+                              paintOrder="stroke"
+                              style={{ pointerEvents: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
+                            >
+                              {labels[idx]}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                  {renderSnapshotLoupe()}
+                </div>
+              )}
+
+              {hasNearEdgeCorner && (
+                <div
+                  style={{
+                    display: 'block',
+                    borderRadius: 8,
+                    padding: '8px 12px',
+                    fontSize: 12,
+                    lineHeight: 1.45,
+                    background: 'rgba(245, 158, 11, 0.16)',
+                    border: '1px solid rgba(245, 158, 11, 0.45)',
+                    color: '#fcd34d',
+                  }}
+                >
+                  One or more corners are very close to the camera edge where lens distortion is
+                  strongest or cropped. For better accuracy, add Wall Margin Insets above or switch
+                  to the <b>3D Landmarks (4+)</b> tab.
+                </div>
+              )}
+            </>
+          );
+        })() : extMethod === 'landmarks' ? (() => {
+          const toDispLen = (m: number): number => (floor.units === 'ft' ? metersToFeet(m) : m);
+          const fromDispLen = (v: number): number => (floor.units === 'ft' ? feetToMeters(v) : v);
+          const presetOptions: Array<{ key: string; label: string; point3d: [number, number, number] }> = [];
+          floor.lights.forEach((light) => {
+            presetOptions.push({
+              key: `light:${light.id}`,
+              label: `Light: ${light.name} (${formatDistance(light.center[0], floor.units)}, ${formatDistance(light.center[1], floor.units)}, ${formatDistance(light.center[2], floor.units)})`,
+              point3d: [
+                Number(light.center[0].toFixed(3)),
+                Number(light.center[1].toFixed(3)),
+                Number(light.center[2].toFixed(3)),
+              ],
+            });
+          });
+          physicalWalls.forEach((wall, idx) => {
+            const wallName = describeWall(wall, idx, false);
+            const [tl, tr, br, bl] = getWallSegmentCorners3d(wall, floor.defaultCeilingHeightM, false);
+            presetOptions.push(
+              { key: `wall:${wall.id}:tl`, label: `${wallName} • A Top`, point3d: tl },
+              { key: `wall:${wall.id}:tr`, label: `${wallName} • B Top`, point3d: tr },
+              { key: `wall:${wall.id}:bl`, label: `${wallName} • A Floor`, point3d: bl },
+              { key: `wall:${wall.id}:br`, label: `${wallName} • B Floor`, point3d: br },
+            );
+          });
+
+          const addLandmark = (label: string, point3d: [number, number, number]) => {
+            const count = landmarks.length;
+            const col = count % 4;
+            const row = Math.floor(count / 4);
+            const nx = Math.min(0.85, 0.2 + col * 0.2);
+            const ny = Math.min(0.85, 0.25 + row * 0.2);
+            const id = `lm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            setLandmarks((prev) => [
+              ...prev,
+              { id, label, point3d, imageNorm2d: [nx, ny] },
+            ]);
+          };
+
+          return (
+            <>
+              <div className="muted">
+                You don&apos;t need lights or full wall corners in view — any <b>4 or more</b>{' '}
+                visible rigid spots whose 3D location you know (wall corner, doorway top, window
+                frame corner, wall outlet, or furniture corner at varied heights) work great. Pick
+                points on the <b>2D Blueprint</b> or list below, then drag each numbered pin onto
+                the snapshot under the magnifying loupe.
+              </div>
+
+              <div className="row" style={{ flexWrap: 'wrap' }}>
+                <button className="btn" onClick={handleGrabWallSnapshot}>
+                  <Camera size={14} /> {snapUrl ? 'Refresh Snapshot' : 'Grab Snapshot'}
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${clickLandmarkIdx !== null ? 'primary' : ''}`}
+                  disabled={!snapUrl || landmarks.length === 0}
+                  onClick={() =>
+                    setClickLandmarkIdx(clickLandmarkIdx !== null ? null : 0)
+                  }
+                >
+                  {clickLandmarkIdx !== null && landmarks[clickLandmarkIdx]
+                    ? `Click #${clickLandmarkIdx + 1}: ${landmarks[clickLandmarkIdx].label}`
+                    : `Click 1→${landmarks.length || 'N'} in Order`}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={busy || !activeCal || !snapUrl || snapError || landmarks.length < 4}
+                  onClick={() => void handleSolveFromLandmarks()}
+                >
+                  Locate Camera from {landmarks.length} Landmarks
+                </button>
+              </div>
+
+              <div className="row" style={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`btn ${pickingLandmark2d ? 'primary' : ''}`}
+                  onClick={() => onTogglePickingLandmark2d?.(!pickingLandmark2d)}
+                >
+                  {pickingLandmark2d
+                    ? 'Click on 2D Blueprint... (Cancel)'
+                    : 'Pick Point on 2D Blueprint'}
+                </button>
+                <select
+                  value={quickAddPresetKey}
+                  onChange={(e) => setQuickAddPresetKey(e.target.value)}
+                  style={{ flex: 1, minWidth: 180 }}
+                >
+                  <option value="">Quick-pick floorplan point (Light or Wall Corner)...</option>
+                  {presetOptions.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!quickAddPresetKey}
+                  onClick={() => {
+                    const picked = presetOptions.find((o) => o.key === quickAddPresetKey);
+                    if (!picked) return;
+                    addLandmark(picked.label.split(' (')[0], picked.point3d);
+                  }}
+                >
+                  <Plus size={14} /> Add Picked
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() =>
+                    addLandmark(`Point ${landmarks.length + 1}`, [
+                      1.0,
+                      1.0,
+                      Number((floor.defaultCeilingHeightM * 0.5).toFixed(3)),
+                    ])
+                  }
+                >
+                  <Plus size={14} /> Custom 3D Point
+                </button>
+              </div>
+
+              {snapError && (
+                <div className="pill err">Could not load camera snapshot — check that the camera stream is online and click Refresh Snapshot.</div>
+              )}
+
+              {snapUrl && !snapError && (
+                <div
+                  style={{
+                    position: 'relative',
+                    width: '100%',
+                    userSelect: 'none',
+                    WebkitUserSelect: 'none',
+                  }}
+                >
+                  <div
+                    onDragStart={(e) => e.preventDefault()}
+                    style={{
+                      position: 'relative',
+                      width: '100%',
+                      borderRadius: 8,
+                      overflow: 'hidden',
+                      border: '1px solid var(--border)',
+                      touchAction: 'none',
+                      userSelect: 'none',
+                      WebkitUserSelect: 'none',
+                    }}
+                  >
+                    <img
+                      src={snapUrl}
+                      alt="Room landmark snapshot"
+                      onDragStart={(e) => e.preventDefault()}
+                      style={{
+                        width: '100%',
+                        display: 'block',
+                        userSelect: 'none',
+                        WebkitUserSelect: 'none',
+                        pointerEvents: 'none',
+                      }}
+                      draggable={false}
+                      onError={() => setSnapError(true)}
+                      onLoad={(e) => {
+                        setSnapError(false);
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0) {
+                          setSnapSize({ w: img.naturalWidth, h: img.naturalHeight });
+                        }
+                      }}
+                    />
+                    <svg
+                      ref={svgOverlayRef}
+                      viewBox="0 0 1000 1000"
+                      preserveAspectRatio="none"
+                      onDragStart={(e) => e.preventDefault()}
+                      style={{
+                        position: 'absolute',
+                        inset: 0,
+                        width: '100%',
+                        height: '100%',
+                        cursor: clickLandmarkIdx !== null ? 'crosshair' : 'grab',
+                        userSelect: 'none',
+                        WebkitUserSelect: 'none',
+                      }}
+                      onPointerDown={handleSvgPointerDown}
+                      onPointerMove={handleSvgPointerMove}
+                      onPointerUp={handleSvgPointerUp}
+                      onPointerCancel={handleSvgPointerUp}
+                      onPointerLeave={handleSvgPointerLeave}
+                    >
+                      {landmarks.map((lm, idx) => {
+                        const isNext = clickLandmarkIdx === idx;
+                        return (
+                          <g key={lm.id}>
+                            <circle
+                              cx={lm.imageNorm2d[0] * 1000}
+                              cy={lm.imageNorm2d[1] * 1000}
+                              r={isNext ? 22 : 17}
+                              fill={isNext ? '#22c55e' : '#f59e0b'}
+                              stroke="#ffffff"
+                              strokeWidth="3"
+                            />
+                            <text
+                              x={lm.imageNorm2d[0] * 1000}
+                              y={lm.imageNorm2d[1] * 1000 - 22}
+                              textAnchor="middle"
+                              fill="#ffffff"
+                              fontSize="24"
+                              fontWeight="700"
+                              stroke="#0b0f17"
+                              strokeWidth="6"
+                              paintOrder="stroke"
+                              style={{ pointerEvents: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
+                            >
+                              {idx + 1}: {lm.label.slice(0, 18)}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                  {renderSnapshotLoupe()}
+                </div>
+              )}
+
+              {landmarks.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {landmarks.map((lm, idx) => (
+                    <div
+                      key={lm.id}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        padding: '6px 8px',
+                        borderRadius: 8,
+                        border: '1px solid var(--border)',
+                        background: 'rgba(15, 23, 42, 0.35)',
+                      }}
+                    >
+                      <div className="row" style={{ alignItems: 'center', gap: 6 }}>
+                        <span className="mono" style={{ fontWeight: 700, color: '#fbbf24' }}>
+                          #{idx + 1}
+                        </span>
+                        <input
+                          type="text"
+                          value={lm.label}
+                          style={{ flex: 1 }}
+                          onChange={(e) =>
+                            setLandmarks((prev) =>
+                              prev.map((item, j) =>
+                                j === idx ? { ...item, label: e.target.value } : item,
+                              ),
+                            )
+                          }
+                          aria-label={`Landmark ${idx + 1} label`}
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: '4px 6px' }}
+                          title="Remove landmark"
+                          onClick={() => {
+                            setClickLandmarkIdx(null);
+                            setLandmarks((prev) => prev.filter((_, j) => j !== idx));
+                          }}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(3, minmax(0, 1fr)) auto',
+                          gap: 6,
+                          alignItems: 'end',
+                        }}
+                      >
+                        {(['X', 'Y', 'Z'] as const).map((axis, axisIdx) => (
+                          <label key={axis} className="field" style={{ gap: 2, fontSize: 11 }}>
+                            <span>
+                              {axis} ({floor.units})
+                            </span>
+                            <NumberInput
+                              min={-50}
+                              max={50}
+                              decimals={3}
+                              value={toDispLen(lm.point3d[axisIdx])}
+                              onChange={(v) =>
+                                setLandmarks((prev) =>
+                                  prev.map((item, j) => {
+                                    if (j !== idx) return item;
+                                    const nextPt: [number, number, number] = [...item.point3d];
+                                    nextPt[axisIdx] = Number(fromDispLen(v).toFixed(4));
+                                    return { ...item, point3d: nextPt };
+                                  }),
+                                )
+                              }
+                            />
+                          </label>
+                        ))}
+                        <div className="row" style={{ gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: '4px 7px', fontSize: 11 }}
+                            title="Set height Z to floor (0)"
+                            onClick={() =>
+                              setLandmarks((prev) =>
+                                prev.map((item, j) =>
+                                  j === idx
+                                    ? {
+                                        ...item,
+                                        point3d: [item.point3d[0], item.point3d[1], 0],
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
+                          >
+                            Floor
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: '4px 7px', fontSize: 11 }}
+                            title="Set height Z to ceiling height"
+                            onClick={() =>
+                              setLandmarks((prev) =>
+                                prev.map((item, j) =>
+                                  j === idx
+                                    ? {
+                                        ...item,
+                                        point3d: [
+                                          item.point3d[0],
+                                          item.point3d[1],
+                                          Number(floor.defaultCeilingHeightM.toFixed(3)),
+                                        ],
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
+                          >
+                            Ceil
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          );
+        })() : (
           <>
             <div className="muted">
               Place the pattern flat against a wall—or closer to the camera on a table/stand parallel

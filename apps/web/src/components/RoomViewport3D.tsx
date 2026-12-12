@@ -8,6 +8,7 @@ import {
   computeWallSegmentBoardGeometry,
   formatDistance,
   polygonAreaAndCentroid,
+  resolveWallThicknessM,
   roomToThreeJs,
   threeJsToRoom,
   type CalibrationProfile,
@@ -18,6 +19,7 @@ import {
   type Vec3,
   type WallSegmentCalibrationRef,
 } from '@smartlytze/contracts';
+import { ToggleSwitch } from './ToggleSwitch';
 
 const POSE_CONNECTIONS: Array<[number, number]> = [
   [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
@@ -59,6 +61,30 @@ function makeTextSprite(text: string, color: string, bg = 'rgba(11,15,23,0.82)',
   const sprite = new THREE.Sprite(mat);
   sprite.scale.set(scaleW, scaleW * 0.25, 1);
   return sprite;
+}
+
+function makeDiagonalHatchTexture(repeatX: number, repeatY: number): THREE.CanvasTexture {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#1f2937';
+  ctx.fillRect(0, 0, size, size);
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 10;
+  for (let offset = -size; offset <= size * 2; offset += 32) {
+    ctx.beginPath();
+    ctx.moveTo(offset, size);
+    ctx.lineTo(offset + size, 0);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(Math.max(1, repeatX), Math.max(1, repeatY));
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function disposeObject3D(obj: THREE.Object3D): void {
@@ -103,6 +129,9 @@ interface Props {
   wallRef?: WallSegmentCalibrationRef | null;
   showBoardPreview?: boolean;
   telemetry: TelemetryFrame | null;
+  gridVisible?: boolean;
+  onChangeGridVisible?: (visible: boolean) => void;
+  gridStepM?: number | null;
 }
 
 export function RoomViewport3D({
@@ -118,6 +147,9 @@ export function RoomViewport3D({
   wallRef,
   showBoardPreview,
   telemetry,
+  gridVisible = true,
+  onChangeGridVisible,
+  gridStepM = null,
 }: Props) {
   const [gizmoMode, setGizmoMode] = useState<'translate' | 'scale'>('translate');
   const [bakeTick, setBakeTick] = useState(0);
@@ -357,10 +389,17 @@ export function RoomViewport3D({
       floor.defaultCeilingHeightM,
     );
 
-    const gridSpan = Math.max(bounds.widthX, bounds.depthY, 6) * 1.4;
-    const grid = new THREE.GridHelper(gridSpan, Math.max(12, Math.round(gridSpan * 2)), '#334155', '#1e293b');
-    grid.position.set(bounds.centerX, 0.001, -bounds.centerY);
-    grp.add(grid);
+    if (gridVisible) {
+      const gridSpan = Math.max(bounds.widthX, bounds.depthY, 6) * 1.4;
+      const hasFixedStep = gridStepM !== null && gridStepM > 0;
+      const divisions = hasFixedStep
+        ? Math.max(4, Math.min(200, Math.round(gridSpan / gridStepM!)))
+        : Math.max(12, Math.round(gridSpan * 2));
+      const actualSpan = hasFixedStep ? divisions * gridStepM! : gridSpan;
+      const grid = new THREE.GridHelper(actualSpan, divisions, '#334155', '#1e293b');
+      grid.position.set(bounds.centerX, 0.001, -bounds.centerY);
+      grp.add(grid);
+    }
 
     // Tinted room floor polygons & name labels
     for (const r of floor.rooms) {
@@ -411,41 +450,131 @@ export function RoomViewport3D({
       }
 
       const h = w.heightM ?? floor.defaultCeilingHeightM;
+      const thickM = resolveWallThicknessM(w, floor.defaultWallThicknessM);
       const isOpaque = w.blocking === 'opaque';
-      const wireColor = isSel ? '#22c55e' : isOpaque ? '#f59e0b' : '#38bdf8';
+      const wireColor = isSel ? '#38bdf8' : isOpaque ? '#94a3b8' : '#fde047';
 
       const pA0 = new THREE.Vector3(...roomToThreeJs([w.a[0], w.a[1], 0]));
       const pB0 = new THREE.Vector3(...roomToThreeJs([w.b[0], w.b[1], 0]));
-      const pA1 = new THREE.Vector3(...roomToThreeJs([w.a[0], w.a[1], h]));
-      const pB1 = new THREE.Vector3(...roomToThreeJs([w.b[0], w.b[1], h]));
+      const mid = new THREE.Vector3((pA0.x + pB0.x) / 2, h / 2, (pA0.z + pB0.z) / 2);
+      const wallYaw = -Math.atan2(pB0.z - pA0.z, pB0.x - pA0.x);
 
-      const edgePts = [pA0, pB0, pA1, pB1, pA0, pA1, pB0, pB1];
-      grp.add(
-        new THREE.LineSegments(
-          new THREE.BufferGeometry().setFromPoints(edgePts),
+      const makeWallMaterial = (side?: THREE.Side) =>
+        isOpaque
+          ? new THREE.MeshBasicMaterial({
+              color: '#ffffff',
+              map: makeDiagonalHatchTexture(len * 2, h * 2),
+              transparent: true,
+              opacity: isSel ? 0.86 : 0.76,
+              ...(side !== undefined ? { side } : {}),
+              depthWrite: false,
+            })
+          : new THREE.MeshBasicMaterial({
+              color: isSel ? '#38bdf8' : '#fde047',
+              transparent: true,
+              opacity: isSel ? 0.24 : 0.12,
+              ...(side !== undefined ? { side } : {}),
+              depthWrite: false,
+            });
+
+      if (thickM > 0.005) {
+        const boxGeom = new THREE.BoxGeometry(len, h, thickM);
+        const slab = new THREE.Mesh(boxGeom, makeWallMaterial());
+        slab.position.copy(mid);
+        slab.rotation.y = wallYaw;
+        grp.add(slab);
+
+        const wire = new THREE.LineSegments(
+          new THREE.EdgesGeometry(boxGeom),
           new THREE.LineBasicMaterial({
             color: wireColor,
             transparent: true,
-            opacity: isOpaque || isSel ? 0.95 : 0.65,
+            opacity: isOpaque || isSel ? 0.95 : 0.55,
           }),
-        ),
-      );
+        );
+        wire.position.copy(mid);
+        wire.rotation.y = wallYaw;
+        grp.add(wire);
+      } else {
+        const pA1 = new THREE.Vector3(...roomToThreeJs([w.a[0], w.a[1], h]));
+        const pB1 = new THREE.Vector3(...roomToThreeJs([w.b[0], w.b[1], h]));
 
-      // Translucent wall panel (stronger for opaque/blocking walls)
-      const mid = new THREE.Vector3((pA0.x + pB0.x) / 2, h / 2, (pA0.z + pB0.z) / 2);
-      const wallPlane = new THREE.Mesh(
-        new THREE.PlaneGeometry(len, h),
-        new THREE.MeshBasicMaterial({
-          color: isSel ? '#22c55e' : isOpaque ? '#f59e0b' : '#38bdf8',
-          transparent: true,
-          opacity: isSel ? 0.24 : isOpaque ? 0.22 : 0.05,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-        }),
-      );
-      wallPlane.position.copy(mid);
-      wallPlane.rotation.y = -Math.atan2(pB0.z - pA0.z, pB0.x - pA0.x);
-      grp.add(wallPlane);
+        const edgePts = [pA0, pB0, pA1, pB1, pA0, pA1, pB0, pB1];
+        grp.add(
+          new THREE.LineSegments(
+            new THREE.BufferGeometry().setFromPoints(edgePts),
+            new THREE.LineBasicMaterial({
+              color: wireColor,
+              transparent: true,
+              opacity: isOpaque || isSel ? 0.95 : 0.55,
+            }),
+          ),
+        );
+
+        const wallPlane = new THREE.Mesh(
+          new THREE.PlaneGeometry(len, h),
+          makeWallMaterial(THREE.DoubleSide),
+        );
+        wallPlane.position.copy(mid);
+        wallPlane.rotation.y = wallYaw;
+        grp.add(wallPlane);
+      }
+
+      if (w.kind === 'wall' && len >= 0.25) {
+        const tx = (w.b[0] - w.a[0]) / len;
+        const ty = (w.b[1] - w.a[1]) / len;
+        let nx = -ty;
+        let ny = tx;
+        const midX = (w.a[0] + w.b[0]) / 2;
+        const midY = (w.a[1] + w.b[1]) / 2;
+        if ((midX - bounds.centerX) * nx + (midY - bounds.centerY) * ny < 0) {
+          nx = -nx;
+          ny = -ny;
+        }
+        const offM = thickM * 0.5 + 0.24;
+        const tickStart = thickM * 0.5 + 0.03;
+        const tickEnd = offM + 0.07;
+        const dimZ = 0.03;
+        const dA: [number, number, number] = [w.a[0] + nx * offM, w.a[1] + ny * offM, dimZ];
+        const dB: [number, number, number] = [w.b[0] + nx * offM, w.b[1] + ny * offM, dimZ];
+        const arrowLen = Math.min(0.14, len * 0.18);
+        const arrowW = arrowLen * 0.42;
+
+        const dimPts: THREE.Vector3[] = [
+          new THREE.Vector3(...roomToThreeJs(dA)),
+          new THREE.Vector3(...roomToThreeJs(dB)),
+          new THREE.Vector3(...roomToThreeJs([w.a[0] + nx * tickStart, w.a[1] + ny * tickStart, dimZ])),
+          new THREE.Vector3(...roomToThreeJs([w.a[0] + nx * tickEnd, w.a[1] + ny * tickEnd, dimZ])),
+          new THREE.Vector3(...roomToThreeJs([w.b[0] + nx * tickStart, w.b[1] + ny * tickStart, dimZ])),
+          new THREE.Vector3(...roomToThreeJs([w.b[0] + nx * tickEnd, w.b[1] + ny * tickEnd, dimZ])),
+          new THREE.Vector3(...roomToThreeJs(dA)),
+          new THREE.Vector3(...roomToThreeJs([dA[0] + tx * arrowLen + nx * arrowW, dA[1] + ty * arrowLen + ny * arrowW, dimZ])),
+          new THREE.Vector3(...roomToThreeJs(dA)),
+          new THREE.Vector3(...roomToThreeJs([dA[0] + tx * arrowLen - nx * arrowW, dA[1] + ty * arrowLen - ny * arrowW, dimZ])),
+          new THREE.Vector3(...roomToThreeJs(dB)),
+          new THREE.Vector3(...roomToThreeJs([dB[0] - tx * arrowLen + nx * arrowW, dB[1] - ty * arrowLen + ny * arrowW, dimZ])),
+          new THREE.Vector3(...roomToThreeJs(dB)),
+          new THREE.Vector3(...roomToThreeJs([dB[0] - tx * arrowLen - nx * arrowW, dB[1] - ty * arrowLen - ny * arrowW, dimZ])),
+        ];
+        grp.add(
+          new THREE.LineSegments(
+            new THREE.BufferGeometry().setFromPoints(dimPts),
+            new THREE.LineBasicMaterial({
+              color: isSel ? '#38bdf8' : '#94a3b8',
+              transparent: true,
+              opacity: isSel ? 0.95 : 0.72,
+            }),
+          ),
+        );
+        const dimLbl = makeTextSprite(
+          formatDistance(len, floor.units),
+          isSel ? '#38bdf8' : '#e2e8f0',
+          'rgba(11,15,23,0.9)',
+          0.68,
+        );
+        dimLbl.position.set((dA[0] + dB[0]) / 2, 0.065, -(dA[1] + dB[1]) / 2);
+        grp.add(dimLbl);
+      }
     }
 
     const mkAxis = (dir: THREE.Vector3, color: string, len = 0.85) =>
@@ -453,7 +582,45 @@ export function RoomViewport3D({
     grp.add(mkAxis(new THREE.Vector3(1, 0, 0), '#ef4444'));
     grp.add(mkAxis(new THREE.Vector3(0, 0, -1), '#22c55e'));
     grp.add(mkAxis(new THREE.Vector3(0, 1, 0), '#3b82f6'));
-  }, [floor.walls, floor.rooms, floor.lights, floor.defaultCeilingHeightM, selectedWallId]);
+
+    const xTipLabel = makeTextSprite('+X', '#f87171', 'rgba(11,15,23,0.88)', 0.52);
+    xTipLabel.position.set(0.98, 0.14, 0);
+    grp.add(xTipLabel);
+
+    const yTipLabel = makeTextSprite('+Y', '#4ade80', 'rgba(11,15,23,0.88)', 0.52);
+    yTipLabel.position.set(0, 0.14, -0.98);
+    grp.add(yTipLabel);
+
+    const zTipLabel = makeTextSprite('+Z', '#60a5fa', 'rgba(11,15,23,0.88)', 0.52);
+    zTipLabel.position.set(0, 0.98, 0);
+    grp.add(zTipLabel);
+
+    const zLabel = makeTextSprite(
+      `Z • Height (${formatDistance(bounds.maxH, floor.units)})`,
+      '#60a5fa',
+      'rgba(11,15,23,0.88)',
+      1.25,
+    );
+    zLabel.position.set(bounds.minX - 0.25, bounds.maxH * 0.62, -bounds.minY + 0.2);
+    grp.add(zLabel);
+
+    // Compass labels around floorplan bounds (outside wall dimensions)
+    const northLbl = makeTextSprite('NORTH (+Y)', '#94a3b8', 'rgba(11,15,23,0.75)', 1.05);
+    northLbl.position.set(bounds.centerX, 0.08, -bounds.maxY - 0.78);
+    grp.add(northLbl);
+
+    const southLbl = makeTextSprite('SOUTH (-Y)', '#94a3b8', 'rgba(11,15,23,0.75)', 0.95);
+    southLbl.position.set(bounds.centerX, 0.08, -bounds.minY + 0.88);
+    grp.add(southLbl);
+
+    const westLbl = makeTextSprite('WEST (-X)', '#94a3b8', 'rgba(11,15,23,0.75)', 0.95);
+    westLbl.position.set(bounds.minX - 0.92, 0.08, -bounds.centerY);
+    grp.add(westLbl);
+
+    const eastLbl = makeTextSprite('EAST (+X)', '#94a3b8', 'rgba(11,15,23,0.75)', 0.95);
+    eastLbl.position.set(bounds.maxX + 0.78, 0.08, -bounds.centerY);
+    grp.add(eastLbl);
+  }, [floor.walls, floor.rooms, floor.lights, floor.defaultCeilingHeightM, floor.defaultWallThicknessM, floor.units, gridStepM, gridVisible, selectedWallId]);
 
   // Update Light Fixtures & TransformControls attachment
   useEffect(() => {
@@ -772,6 +939,15 @@ export function RoomViewport3D({
           )}
         </div>
         <div className="row">
+          {onChangeGridVisible && (
+            <ToggleSwitch
+              compact
+              checked={gridVisible}
+              onChange={onChangeGridVisible}
+              label="Grid"
+              title="Show or hide the 3D floor grid"
+            />
+          )}
           <button className="btn" onClick={() => setViewPreset('orbit')}>Orbit</button>
           <button className="btn" onClick={() => setViewPreset('top')}>Top Plan</button>
           <button

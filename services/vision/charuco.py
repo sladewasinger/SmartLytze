@@ -267,6 +267,26 @@ def calibrate_intrinsics(
     }
 
 
+def _monotonic_radial_limit(dist_coeffs: np.ndarray) -> float:
+    """Return max normalized radius r=hypot(x,y)/z where radial distortion remains strictly monotonic."""
+    d = np.asarray(dist_coeffs, dtype=np.float64).ravel()
+    k1 = float(d[0]) if len(d) > 0 else 0.0
+    k2 = float(d[1]) if len(d) > 1 else 0.0
+    k3 = float(d[4]) if len(d) > 4 else 0.0
+
+    rs = np.linspace(0.05, 1.4, 270)
+    r2 = rs * rs
+    r4 = r2 * r2
+    r6 = r4 * r2
+    radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+    dradial_dr = 1.0 + 3.0 * k1 * r2 + 5.0 * k2 * r4 + 7.0 * k3 * r6
+    bad = np.where((radial <= 0.15) | (dradial_dr <= 0.08))[0]
+    if len(bad) == 0:
+        return 1.25
+    r_crit = float(rs[int(bad[0])])
+    return float(max(0.35, min(1.25, r_crit * 0.92)))
+
+
 def _solve_pnp_room_pose(
     bgr: np.ndarray,
     obj_pts: np.ndarray,
@@ -281,9 +301,10 @@ def _solve_pnp_room_pose(
 ) -> dict[str, Any]:
     K = np.array(camera_matrix, dtype=np.float64)
     dist = np.array(dist_coeffs, dtype=np.float64)
+    max_valid_r = _monotonic_radial_limit(dist)
 
     candidates: list[tuple[np.ndarray, np.ndarray]] = []
-    for flag in (cv2.SOLVEPNP_IPPE, cv2.SOLVEPNP_SQPNP):
+    for flag in (cv2.SOLVEPNP_IPPE, cv2.SOLVEPNP_SQPNP, cv2.SOLVEPNP_EPNP):
         try:
             retval, rvecs, tvecs, _ = cv2.solvePnPGeneric(
                 obj_pts, img_pts, K, dist, flags=flag
@@ -388,7 +409,7 @@ def _solve_pnp_room_pose(
         z_c = cam_seg[:, 2]
         # Only project points inside the valid forward FOV cone so radial distortion never folds back
         r_norm = np.hypot(cam_seg[:, 0], cam_seg[:, 1]) / np.maximum(z_c, 1e-6)
-        valid_mask = (z_c > 0.35) & (r_norm < 1.25)
+        valid_mask = (z_c > 0.35) & (r_norm < max_valid_r)
         if np.count_nonzero(valid_mask) < 2:
             continue
         valid_3d = seg_3d[valid_mask]

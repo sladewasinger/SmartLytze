@@ -25,6 +25,30 @@ export type LightShape = z.infer<typeof LightShapeSchema>;
 export const LightActionModeSchema = z.enum(['toggle', 'turn_on', 'turn_off']);
 export type LightActionMode = z.infer<typeof LightActionModeSchema>;
 
+export const AudioTriggerModeSchema = z.enum(['snaps_and_claps', 'claps']);
+export type AudioTriggerMode = z.infer<typeof AudioTriggerModeSchema>;
+
+export const BeepSoundPresetSchema = z.enum([
+  'classic',
+  'soft_bell',
+  'retro_arcade',
+  'sci_fi',
+  'marimba',
+  'short_click',
+  'silent',
+]);
+export type BeepSoundPreset = z.infer<typeof BeepSoundPresetSchema>;
+
+export const BEEP_SOUND_PRESETS: ReadonlyArray<{ value: BeepSoundPreset; label: string }> = [
+  { value: 'classic', label: 'Classic Chime' },
+  { value: 'soft_bell', label: 'Soft Bell' },
+  { value: 'retro_arcade', label: 'Retro Arcade' },
+  { value: 'sci_fi', label: 'Sci-Fi Chirp' },
+  { value: 'marimba', label: 'Wood Marimba' },
+  { value: 'short_click', label: 'Subtle Tick' },
+  { value: 'silent', label: 'Silent (Off)' },
+];
+
 export const LightFixtureSchema = z.object({
   id: SafeIdSchema,
   name: z.string().min(1).default('Light'),
@@ -36,6 +60,7 @@ export const LightFixtureSchema = z.object({
   enabled: z.boolean().default(true),
   actionOverride: LightActionModeSchema.nullable().default(null),
   clapCountOverride: z.number().int().min(2).max(5).nullable().default(null),
+  beepPresetOverride: BeepSoundPresetSchema.nullable().default(null),
 });
 export type LightFixture = z.infer<typeof LightFixtureSchema>;
 
@@ -45,13 +70,25 @@ export type WallKind = z.infer<typeof WallKindSchema>;
 export const WallBlockingSchema = z.enum(['pass_through', 'opaque']);
 export type WallBlocking = z.infer<typeof WallBlockingSchema>;
 
+export const DEFAULT_WALL_THICKNESS_M = 0.12065; // 4.75" (2x4 framing + 5/8" drywall both sides)
+
+export const WALL_THICKNESS_PRESETS: ReadonlyArray<{ label: string; thicknessM: number }> = [
+  { label: '2×4 + 5/8" drywall (4.75" / 121 mm)', thicknessM: 0.12065 },
+  { label: '2×4 + 1/2" drywall (4.5" / 114 mm)', thicknessM: 0.1143 },
+  { label: '2×6 + 1/2" drywall (6.5" / 165 mm)', thicknessM: 0.1651 },
+  { label: '2×6 + 5/8" drywall (6.75" / 171 mm)', thicknessM: 0.17145 },
+  { label: '8" Concrete / Block (8" / 203 mm)', thicknessM: 0.2032 },
+  { label: 'Thin Line (0)', thicknessM: 0 },
+];
+
 export const WallSegmentSchema = z.object({
   id: SafeIdSchema,
   a: Vec2Schema,
   b: Vec2Schema,
   kind: WallKindSchema.default('wall'),
-  blocking: WallBlockingSchema.default('pass_through'),
+  blocking: WallBlockingSchema.default('opaque'),
   heightM: z.number().min(0.5).max(10).nullable().default(null),
+  thicknessM: z.number().min(0).max(2.0).nullable().optional(),
   label: z.string().max(64).optional(),
 });
 export type WallSegment = z.infer<typeof WallSegmentSchema>;
@@ -89,6 +126,7 @@ export const CameraConfigSchema = z.object({
   hasSecret: z.boolean().default(false),
   calibrationId: SafeIdSchema.nullable().default(null),
   audioTriggerEnabled: z.boolean().default(true),
+  speakerBeepEnabled: z.boolean().default(true),
   enabled: z.boolean().default(true),
 });
 export type CameraConfig = z.infer<typeof CameraConfigSchema>;
@@ -109,6 +147,10 @@ export const RoomConfigSchema = z.object({
   clapCount: z.number().int().min(2).max(5).default(3),
   listenWindowSec: z.number().min(2).max(15).default(5),
   clapAction: LightActionModeSchema.default('toggle'),
+  audioTriggerMode: AudioTriggerModeSchema.default('snaps_and_claps'),
+  audioSensitivity: z.number().min(0.1).max(1.0).default(0.65),
+  fingerGunFallback: z.boolean().default(true),
+  speakerBeepPreset: BeepSoundPresetSchema.default('classic'),
   minElbowAngleDeg: z.number().min(0).max(170).default(35),
   minForearmPitchDeg: z.number().min(-75).max(45).default(-35),
   minForearmLengthM: z.number().min(0.01).max(0.3).default(0.06),
@@ -125,6 +167,7 @@ export const FloorConfigSchema = z.object({
   units: DisplayUnitsSchema.default('m'),
   axes: z.literal('right-handed-z-up').default('right-handed-z-up'),
   defaultCeilingHeightM: z.number().min(1.1).max(10).default(2.5),
+  defaultWallThicknessM: z.number().min(0).max(2.0).default(DEFAULT_WALL_THICKNESS_M),
   walls: z.array(WallSegmentSchema).default([]),
   rooms: z.array(RoomRegionSchema).default([]),
   backdrop: BlueprintBackdropSchema.nullable().default(null),
@@ -134,6 +177,10 @@ export const FloorConfigSchema = z.object({
   clapCount: z.number().int().min(2).max(5).default(3),
   listenWindowSec: z.number().min(2).max(15).default(5),
   clapAction: LightActionModeSchema.default('toggle'),
+  audioTriggerMode: AudioTriggerModeSchema.default('snaps_and_claps'),
+  audioSensitivity: z.number().min(0.1).max(1.0).default(0.65),
+  fingerGunFallback: z.boolean().default(true),
+  speakerBeepPreset: BeepSoundPresetSchema.default('classic'),
   multiPointMode: z.boolean().default(false),
   multiPointExtendSec: z.number().min(1).max(10).default(3.5),
   minElbowAngleDeg: z.number().min(0).max(170).default(35),
@@ -294,6 +341,8 @@ export const TelemetryFrameSchema = z.object({
   localizationMethod: z.enum([
     'floor_anchor',
     'pnp_fallback',
+    'upper_body_scale',
+    'hand_finger_gun',
     'center_fallback',
     'simulated',
     'none',
@@ -718,22 +767,58 @@ export function computeWallSegmentBasis(
   };
 }
 
+export const WallCornerInsetsSchema = z.object({
+  leftM: z.number().min(0).default(0),
+  rightM: z.number().min(0).default(0),
+  topM: z.number().min(0).default(0),
+  bottomM: z.number().min(0).default(0),
+});
+export type WallCornerInsets = z.infer<typeof WallCornerInsetsSchema>;
+
 /**
  * Returns the 4 3D corners of any floorplan wall segment as viewed from the active side:
  * [Top-Left, Top-Right, Bottom-Right, Bottom-Left].
+ * Optional insets shift the rectangle inward along the wall plane (e.g. a window or known sub-rectangle).
  */
 export function getWallSegmentCorners3d(
   wall: Pick<WallSegment, 'a' | 'b' | 'heightM'>,
   defaultHeightM: number,
   flipSide = false,
+  insets?: Partial<WallCornerInsets>,
 ): [Vec3, Vec3, Vec3, Vec3] {
-  const { left2d, right2d, heightM } = computeWallSegmentBasis(wall, defaultHeightM, flipSide);
+  const { left2d, rightDir, lengthM, heightM } = computeWallSegmentBasis(
+    wall,
+    defaultHeightM,
+    flipSide,
+  );
+  const leftInset = Math.max(0, insets?.leftM ?? 0);
+  const rightInset = Math.max(0, insets?.rightM ?? 0);
+  const topInset = Math.max(0, insets?.topM ?? 0);
+  const bottomInset = Math.max(0, insets?.bottomM ?? 0);
+
+  if (leftInset + rightInset >= lengthM - 1e-3) {
+    throw new Error('Wall horizontal insets exceed wall length');
+  }
+  if (topInset + bottomInset >= heightM - 1e-3) {
+    throw new Error('Wall vertical insets exceed wall height');
+  }
+
+  const uLeft = leftInset;
+  const uRight = lengthM - rightInset;
+  const zTop = heightM - topInset;
+  const zBottom = bottomInset;
+
   const r6 = (n: number): number => Math.round(n * 1e6) / 1e6;
+  const pLeftX = left2d[0] + rightDir[0] * uLeft;
+  const pLeftY = left2d[1] + rightDir[1] * uLeft;
+  const pRightX = left2d[0] + rightDir[0] * uRight;
+  const pRightY = left2d[1] + rightDir[1] * uRight;
+
   return [
-    [r6(left2d[0]), r6(left2d[1]), r6(heightM)],
-    [r6(right2d[0]), r6(right2d[1]), r6(heightM)],
-    [r6(right2d[0]), r6(right2d[1]), 0],
-    [r6(left2d[0]), r6(left2d[1]), 0],
+    [r6(pLeftX), r6(pLeftY), r6(zTop)],
+    [r6(pRightX), r6(pRightY), r6(zTop)],
+    [r6(pRightX), r6(pRightY), r6(zBottom)],
+    [r6(pLeftX), r6(pLeftY), r6(zBottom)],
   ];
 }
 
@@ -1340,10 +1425,10 @@ export function formatArea(sqMeters: number, units: DisplayUnits): string {
 export function createSampleMainFloor(): FloorConfig {
   const walls: WallSegment[] = [
     // Living Room (0..4.8 x 0..3.9) + Kitchen (4.8..8.2 x 0..3.9) with 2.4m openway
-    { id: 'w-south-main', a: [0, 0], b: [8.2, 0], kind: 'wall', blocking: 'pass_through', heightM: null },
-    { id: 'w-east-kitchen', a: [8.2, 0], b: [8.2, 3.9], kind: 'wall', blocking: 'pass_through', heightM: null },
-    { id: 'w-north-main', a: [8.2, 3.9], b: [0, 3.9], kind: 'wall', blocking: 'pass_through', heightM: null },
-    { id: 'w-west-living', a: [0, 3.9], b: [0, 0], kind: 'wall', blocking: 'pass_through', heightM: null },
+    { id: 'w-south-main', a: [0, 0], b: [8.2, 0], kind: 'wall', blocking: 'opaque', heightM: null },
+    { id: 'w-east-kitchen', a: [8.2, 0], b: [8.2, 3.9], kind: 'wall', blocking: 'opaque', heightM: null },
+    { id: 'w-north-main', a: [8.2, 3.9], b: [0, 3.9], kind: 'wall', blocking: 'opaque', heightM: null },
+    { id: 'w-west-living', a: [0, 3.9], b: [0, 0], kind: 'wall', blocking: 'opaque', heightM: null },
     // Short stub wall + invisible room divider across the 2.4m wide openway at x=4.8
     { id: 'w-stub-south', a: [4.8, 0], b: [4.8, 0.75], kind: 'wall', blocking: 'opaque', heightM: null },
     { id: 'w-open-divider', a: [4.8, 0.75], b: [4.8, 3.15], kind: 'divider', blocking: 'pass_through', heightM: null },
@@ -1558,5 +1643,566 @@ export function duplicateLightFixture(
       Number(source.center[2].toFixed(3)),
     ],
     ...(source.size ? { size: [source.size[0], source.size[1], source.size[2]] as Vec3 } : {}),
+  };
+}
+
+export interface AdaptiveBlueprintGrid {
+  stepM: number;
+  majorStepM: number;
+  majorEvery: number;
+  majorDisp: number;
+  minorDisp: number;
+  tickDecimals: number;
+}
+
+/**
+ * Compute adaptive major/minor grid spacings so major grid lines stay ~100px
+ * apart across any zoom level from room-scale overview down to sub-millimeter detail.
+ */
+export function computeAdaptiveBlueprintGrid(
+  pxPerM: number,
+  units: DisplayUnits,
+): AdaptiveBlueprintGrid {
+  const safePxPerM = Math.max(1e-3, pxPerM);
+  const pxPerDisp = units === 'ft' ? safePxPerM * METERS_PER_FOOT : safePxPerM;
+  const rawMajor = 100 / pxPerDisp;
+  const exp = Math.floor(Math.log10(Math.max(rawMajor, 1e-9)));
+  const base = 10 ** exp;
+  const frac = rawMajor / base;
+  const mult = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10;
+  const majorDisp = mult * base;
+  const majorEvery = mult === 2 ? 4 : 5;
+  const minorDisp = majorDisp / majorEvery;
+  const stepM = units === 'ft' ? minorDisp * METERS_PER_FOOT : minorDisp;
+  const majorStepM = units === 'ft' ? majorDisp * METERS_PER_FOOT : majorDisp;
+  const tickDecimals =
+    majorDisp < 1 ? Math.min(6, Math.max(1, Math.ceil(-Math.log10(majorDisp)))) : 0;
+  return {
+    stepM,
+    majorStepM,
+    majorEvery,
+    majorDisp,
+    minorDisp,
+    tickDecimals,
+  };
+}
+
+/**
+ * Format a blueprint scale bar length cleanly in m/cm/mm/um or ft/in.
+ */
+export function formatScaleBarDistance(majorDisp: number, units: DisplayUnits): string {
+  const clean = (v: number, maxDec: number) => String(Number(v.toFixed(maxDec)));
+  if (units === 'ft') {
+    if (majorDisp >= 1) return `${clean(majorDisp, 3)} ft`;
+    return `${clean(majorDisp * 12, 3)} in`;
+  }
+  if (majorDisp >= 1) return `${clean(majorDisp, 3)} m`;
+  if (majorDisp >= 0.01) return `${clean(majorDisp * 100, 2)} cm`;
+  if (majorDisp >= 0.001) return `${clean(majorDisp * 1000, 2)} mm`;
+  return `${clean(majorDisp * 1_000_000, 1)} µm`;
+}
+
+/**
+ * Resolve effective wall thickness in meters (0 for dividers; explicit wall override or floor default).
+ */
+export function resolveWallThicknessM(
+  wall: Pick<WallSegment, 'kind' | 'thicknessM'>,
+  defaultWallThicknessM = DEFAULT_WALL_THICKNESS_M,
+): number {
+  if (wall.kind === 'divider') return 0;
+  return wall.thicknessM ?? defaultWallThicknessM;
+}
+
+/**
+ * Compute the 4 world-space 2D rectangle corners of a thick wall centered on `a -> b`.
+ */
+export function computeWallFootprintPolygon(
+  wall: Pick<WallSegment, 'a' | 'b' | 'kind' | 'thicknessM'>,
+  defaultWallThicknessM = DEFAULT_WALL_THICKNESS_M,
+): [Vec2, Vec2, Vec2, Vec2] | null {
+  const thickM = resolveWallThicknessM(wall, defaultWallThicknessM);
+  if (thickM <= 0) return null;
+  const dx = wall.b[0] - wall.a[0];
+  const dy = wall.b[1] - wall.a[1];
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return null;
+  const halfT = thickM * 0.5;
+  const nx = (-dy / len) * halfT;
+  const ny = (dx / len) * halfT;
+  return [
+    [wall.a[0] + nx, wall.a[1] + ny],
+    [wall.b[0] + nx, wall.b[1] + ny],
+    [wall.b[0] - nx, wall.b[1] - ny],
+    [wall.a[0] - nx, wall.a[1] - ny],
+  ];
+}
+
+/**
+ * Format wall thickness with clean metric/imperial readout (e.g. `0.121m (4.75")` or `4.75"`).
+ */
+export function formatWallThickness(thicknessM: number, units: DisplayUnits): string {
+  if (!Number.isFinite(thicknessM) || thicknessM <= 0) return 'thin';
+  const inches = Number((thicknessM / 0.0254).toFixed(2));
+  if (units === 'ft') {
+    return `${inches}"`;
+  }
+  const meters = Number(thicknessM.toFixed(3));
+  return `${meters} m (${inches}")`;
+}
+
+export interface FloorHistoryState {
+  undoStack: FloorConfig[];
+  redoStack: FloorConfig[];
+}
+
+export function createFloorHistory(): FloorHistoryState {
+  return { undoStack: [], redoStack: [] };
+}
+
+function cloneFloorConfig(floor: FloorConfig): FloorConfig {
+  return JSON.parse(JSON.stringify(floor)) as FloorConfig;
+}
+
+/**
+ * Push a floor snapshot onto the undo stack (deduping identical top snapshots, capped at 60).
+ */
+export function recordFloorHistory(
+  history: FloorHistoryState,
+  snapshot: FloorConfig,
+  maxEntries = 60,
+): FloorHistoryState {
+  const cloned = cloneFloorConfig(snapshot);
+  const top = history.undoStack[history.undoStack.length - 1];
+  if (top && JSON.stringify(top) === JSON.stringify(cloned)) {
+    return history;
+  }
+  const undoStack = [...history.undoStack, cloned];
+  if (undoStack.length > maxEntries) {
+    undoStack.splice(0, undoStack.length - maxEntries);
+  }
+  return { undoStack, redoStack: [] };
+}
+
+/**
+ * Pop the previous floor snapshot and push `current` onto the redo stack.
+ */
+export function undoFloorHistory(
+  history: FloorHistoryState,
+  current: FloorConfig,
+): { nextFloor: FloorConfig; history: FloorHistoryState } | null {
+  if (history.undoStack.length === 0) return null;
+  const nextFloor = history.undoStack[history.undoStack.length - 1];
+  return {
+    nextFloor,
+    history: {
+      undoStack: history.undoStack.slice(0, -1),
+      redoStack: [...history.redoStack, cloneFloorConfig(current)],
+    },
+  };
+}
+
+/**
+ * Pop the most recently undone snapshot and push `current` back onto the undo stack.
+ */
+export function redoFloorHistory(
+  history: FloorHistoryState,
+  current: FloorConfig,
+  maxEntries = 60,
+): { nextFloor: FloorConfig; history: FloorHistoryState } | null {
+  if (history.redoStack.length === 0) return null;
+  const nextFloor = history.redoStack[history.redoStack.length - 1];
+  const undoStack = [...history.undoStack, cloneFloorConfig(current)];
+  if (undoStack.length > maxEntries) {
+    undoStack.splice(0, undoStack.length - maxEntries);
+  }
+  return {
+    nextFloor,
+    history: {
+      undoStack,
+      redoStack: history.redoStack.slice(0, -1),
+    },
+  };
+}
+
+export type RotateDirection = 'cw' | 'ccw';
+
+export interface RigidTransform2d90 {
+  direction: RotateDirection;
+  q: [[number, number, number], [number, number, number], [number, number, number]];
+  shift: Vec3;
+}
+
+const r6 = (n: number): number => Math.round(n * 1e6) / 1e6;
+const r3 = (n: number): number => Math.round(n * 1e3) / 1e3;
+
+function applyRigid2d90Vec3(v: Vec3, tf: RigidTransform2d90): Vec3 {
+  const { q, shift } = tf;
+  return [
+    q[0][0] * v[0] + q[0][1] * v[1] + q[0][2] * v[2] + shift[0],
+    q[1][0] * v[0] + q[1][1] * v[1] + q[1][2] * v[2] + shift[1],
+    q[2][0] * v[0] + q[2][1] * v[1] + q[2][2] * v[2] + shift[2],
+  ];
+}
+
+function rotateMatVec3(
+  m: [[number, number, number], [number, number, number], [number, number, number]],
+  v: Vec3,
+): Vec3 {
+  return [
+    m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+    m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+    m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+  ];
+}
+
+/**
+ * Rigidly rotate the entire floorplan 90 degrees CW or CCW around +Z while anchoring
+ * the resulting bounding box at (bounds.minX, bounds.minY).
+ */
+export function rotateFloorPlan90(
+  floor: FloorConfig,
+  direction: RotateDirection,
+): { floor: FloorConfig; transform: RigidTransform2d90 } {
+  const bounds = computeFloorBounds(
+    floor.walls,
+    floor.rooms,
+    floor.lights,
+    floor.defaultCeilingHeightM,
+  );
+  const q: [[number, number, number], [number, number, number], [number, number, number]] =
+    direction === 'cw'
+      ? [
+          [0, 1, 0],
+          [-1, 0, 0],
+          [0, 0, 1],
+        ]
+      : [
+          [0, -1, 0],
+          [1, 0, 0],
+          [0, 0, 1],
+        ];
+  const shift: Vec3 =
+    direction === 'cw'
+      ? [bounds.minX - bounds.minY, bounds.minY + bounds.maxX, 0]
+      : [bounds.minX + bounds.maxY, bounds.minY - bounds.minX, 0];
+  const transform: RigidTransform2d90 = { direction, q, shift };
+
+  const rotPt2 = (pt: Vec2): Vec2 => {
+    const p = applyRigid2d90Vec3([pt[0], pt[1], 0], transform);
+    return [r6(p[0]), r6(p[1])];
+  };
+
+  let nextBackdrop = floor.backdrop;
+  if (floor.backdrop) {
+    const wM = floor.backdrop.imageWidthPx * floor.backdrop.metersPerPixel;
+    const hM = floor.backdrop.imageHeightPx * floor.backdrop.metersPerPixel;
+    const cx = floor.backdrop.originM[0] + wM / 2;
+    const cy = floor.backdrop.originM[1] + hM / 2;
+    const cNext = applyRigid2d90Vec3([cx, cy, 0], transform);
+    const nextDeg = (((floor.backdrop.rotationDeg ?? 0) + (direction === 'cw' ? 90 : 270)) % 360 + 360) % 360;
+    nextBackdrop = {
+      ...floor.backdrop,
+      originM: [r6(cNext[0] - wM / 2), r6(cNext[1] - hM / 2)],
+      rotationDeg: nextDeg,
+    };
+  }
+
+  const rotatedFloor: FloorConfig = {
+    ...floor,
+    walls: floor.walls.map((w) => ({
+      ...w,
+      a: rotPt2(w.a),
+      b: rotPt2(w.b),
+    })),
+    rooms: floor.rooms.map((rm) => ({
+      ...rm,
+      polygon: rm.polygon.map(rotPt2),
+    })),
+    lights: floor.lights.map((l) => {
+      const c = applyRigid2d90Vec3(l.center, transform);
+      return {
+        ...l,
+        center: [r3(c[0]), r3(c[1]), r3(c[2])],
+        ...(l.shape === 'box' && l.size
+          ? { size: [l.size[1], l.size[0], l.size[2]] as Vec3 }
+          : {}),
+      };
+    }),
+    backdrop: nextBackdrop,
+  };
+
+  return { floor: rotatedFloor, transform };
+}
+
+/**
+ * Transform a camera calibration's world extrinsics using the exact rigid 90° transform
+ * returned by `rotateFloorPlan90`, preserving projection and optical center identities.
+ */
+export function rotateCalibrationExtrinsics90(
+  cal: CalibrationProfile,
+  transform: RigidTransform2d90,
+): CalibrationProfile {
+  if (!cal.extrinsics) return cal;
+  const { q, shift } = transform;
+  const qT: [[number, number, number], [number, number, number], [number, number, number]] = [
+    [q[0][0], q[1][0], q[2][0]],
+    [q[0][1], q[1][1], q[2][1]],
+    [q[0][2], q[1][2], q[2][2]],
+  ];
+  const r = cal.extrinsics.roomToCameraR;
+  const nextR: number[][] = [0, 1, 2].map((i) =>
+    [0, 1, 2].map((j) => r[i][0] * qT[0][j] + r[i][1] * qT[1][j] + r[i][2] * qT[2][j]),
+  );
+  const rShift = rotateMatVec3(
+    [
+      [nextR[0][0], nextR[0][1], nextR[0][2]],
+      [nextR[1][0], nextR[1][1], nextR[1][2]],
+      [nextR[2][0], nextR[2][1], nextR[2][2]],
+    ],
+    shift,
+  );
+  const t = cal.extrinsics.roomToCameraT;
+  const nextT: Vec3 = [t[0] - rShift[0], t[1] - rShift[1], t[2] - rShift[2]];
+
+  return {
+    ...cal,
+    extrinsics: {
+      ...cal.extrinsics,
+      roomToCameraR: nextR,
+      roomToCameraT: nextT,
+      cameraPositionRoom: applyRigid2d90Vec3(cal.extrinsics.cameraPositionRoom, transform),
+      cameraForwardRoom: rotateMatVec3(q, cal.extrinsics.cameraForwardRoom),
+      cameraUpRoom: rotateMatVec3(q, cal.extrinsics.cameraUpRoom),
+    },
+  };
+}
+
+// ============================================================================
+// 2D Blueprint CAD Orthogonal, Perpendicular & Corner Alignment Snapping
+// ============================================================================
+
+export interface SnapGuide {
+  kind: 'cardinal_h' | 'cardinal_v' | 'perp' | 'align_x' | 'align_y' | 'diag45' | 'endpoint';
+  from: Vec2;
+  to: Vec2;
+  label?: string;
+}
+
+export interface BlueprintSnapOptions {
+  raw: Vec2;
+  walls: ReadonlyArray<Pick<WallSegment, 'id' | 'a' | 'b'>>;
+  pxPerM: number;
+  gridSnap: boolean;
+  orthoSnap: boolean;
+  gridStepM: number;
+  anchor?: Vec2 | null;
+  excludeEndpoints?: ReadonlyArray<{ wallId: string; end: 'a' | 'b' }>;
+  rawDecimals?: number;
+}
+
+export interface BlueprintSnapResult {
+  point: Vec2;
+  guides: SnapGuide[];
+  snappedAngleLabel: string | null;
+}
+
+export function snapBlueprintPoint(opts: BlueprintSnapOptions): BlueprintSnapResult {
+  const { raw, walls, pxPerM, gridSnap, orthoSnap, gridStepM, anchor, excludeEndpoints } = opts;
+  const rawDec = opts.rawDecimals ?? 3;
+  const safePxPerM = Math.max(pxPerM, 1);
+  const gridDec = gridStepM > 0 && gridStepM < 0.001 ? 4 : Math.max(3, rawDec);
+  const rDec = (val: number, dec: number): number => {
+    const n = Number(val.toFixed(dec));
+    return Object.is(n, -0) ? 0 : n;
+  };
+  const snapScalar = (val: number): number =>
+    gridSnap && gridStepM > 0
+      ? rDec(Math.round(val / gridStepM) * gridStepM, gridDec)
+      : rDec(val, rawDec);
+
+  const isExcluded = (wallId: string, end: 'a' | 'b'): boolean =>
+    Boolean(excludeEndpoints?.some((ex) => ex.wallId === wallId && ex.end === end));
+
+  const endpoints: Array<{ pt: Vec2; wallId: string; end: 'a' | 'b' }> = [];
+  for (const w of walls) {
+    if (!isExcluded(w.id, 'a')) endpoints.push({ pt: [w.a[0], w.a[1]], wallId: w.id, end: 'a' });
+    if (!isExcluded(w.id, 'b')) endpoints.push({ pt: [w.b[0], w.b[1]], wallId: w.id, end: 'b' });
+  }
+
+  // 1. Existing endpoint snap (active whenever either snap mode is on)
+  if (orthoSnap || gridSnap) {
+    const endpointSnapDist = Math.min(0.24, 16 / safePxPerM);
+    let bestEp: Vec2 | null = null;
+    let bestDist = endpointSnapDist;
+    for (const ep of endpoints) {
+      const d = Math.hypot(ep.pt[0] - raw[0], ep.pt[1] - raw[1]);
+      if (d < bestDist) {
+        bestDist = d;
+        bestEp = ep.pt;
+      }
+    }
+    if (bestEp) {
+      let snappedAngleLabel: string | null = null;
+      if (anchor && Math.hypot(bestEp[0] - anchor[0], bestEp[1] - anchor[1]) > 1e-4) {
+        if (Math.abs(bestEp[1] - anchor[1]) < 1e-4) {
+          snappedAngleLabel = bestEp[0] >= anchor[0] ? '0° E' : '180° W';
+        } else if (Math.abs(bestEp[0] - anchor[0]) < 1e-4) {
+          snappedAngleLabel = bestEp[1] >= anchor[1] ? '90° N' : '270° S';
+        }
+      }
+      return {
+        point: [bestEp[0], bestEp[1]],
+        guides: [{ kind: 'endpoint', from: anchor ?? raw, to: [bestEp[0], bestEp[1]] }],
+        snappedAngleLabel,
+      };
+    }
+  }
+
+  const alignTolM = Math.min(0.18, 10 / safePxPerM);
+  const findAxisAlign = (val: number, axis: 0 | 1, anchorVal: number | null): Vec2 | null => {
+    let bestPt: Vec2 | null = null;
+    let bestDiff = alignTolM;
+    for (const ep of endpoints) {
+      if (anchorVal !== null && Math.abs(ep.pt[axis] - anchorVal) <= 1e-4) continue;
+      const diff = Math.abs(ep.pt[axis] - val);
+      if (diff <= bestDiff) {
+        bestDiff = diff;
+        bestPt = ep.pt;
+      }
+    }
+    return bestPt;
+  };
+
+  // 2. Orthogonal / cardinal / perpendicular / 45° lock relative to anchor
+  if (orthoSnap && anchor) {
+    const dx = raw[0] - anchor[0];
+    const dy = raw[1] - anchor[1];
+    const len = Math.hypot(dx, dy);
+    const angleTolRad = (8 * Math.PI) / 180;
+
+    if (len > Math.min(0.05, 6 / safePxPerM)) {
+      const guides: SnapGuide[] = [];
+
+      // a) Cardinal Horizontal (0° / 180°) — preserve anchor[1] strictly off-grid
+      if (Math.atan2(Math.abs(dy), Math.abs(dx)) < angleTolRad) {
+        const y = anchor[1];
+        const alignEpX = findAxisAlign(raw[0], 0, anchor[0]);
+        const x = alignEpX ? alignEpX[0] : snapScalar(raw[0]);
+        if (alignEpX) {
+          guides.push({ kind: 'align_x', from: alignEpX, to: [x, y] });
+        }
+        guides.push({ kind: 'cardinal_h', from: anchor, to: [x, y] });
+        return {
+          point: [x, y],
+          guides,
+          snappedAngleLabel: x >= anchor[0] ? '0° E' : '180° W',
+        };
+      }
+
+      // b) Cardinal Vertical (90° / 270°) — preserve anchor[0] strictly off-grid
+      if (Math.atan2(Math.abs(dx), Math.abs(dy)) < angleTolRad) {
+        const x = anchor[0];
+        const alignEpY = findAxisAlign(raw[1], 1, anchor[1]);
+        const y = alignEpY ? alignEpY[1] : snapScalar(raw[1]);
+        if (alignEpY) {
+          guides.push({ kind: 'align_y', from: alignEpY, to: [x, y] });
+        }
+        guides.push({ kind: 'cardinal_v', from: anchor, to: [x, y] });
+        return {
+          point: [x, y],
+          guides,
+          snappedAngleLabel: y >= anchor[1] ? '90° N' : '270° S',
+        };
+      }
+
+      // c) Perpendicular (⊥ 90°) or collinear extension to any wall meeting at anchor
+      let bestRay: { dir: Vec2; isPerp: boolean; errRad: number } | null = null;
+      for (const w of walls) {
+        if (isExcluded(w.id, 'a') || isExcluded(w.id, 'b')) continue;
+        const touchesA = Math.hypot(w.a[0] - anchor[0], w.a[1] - anchor[1]) < 1e-3;
+        const touchesB = Math.hypot(w.b[0] - anchor[0], w.b[1] - anchor[1]) < 1e-3;
+        if (!touchesA && !touchesB) continue;
+        const wx = w.b[0] - w.a[0];
+        const wy = w.b[1] - w.a[1];
+        const wLen = Math.hypot(wx, wy);
+        if (wLen < 1e-4) continue;
+        const ux = wx / wLen;
+        const uy = wy / wLen;
+        const candidateRays: Array<{ dir: Vec2; isPerp: boolean }> = [
+          { dir: [-uy, ux], isPerp: true },
+          { dir: [uy, -ux], isPerp: true },
+          { dir: [ux, uy], isPerp: false },
+          { dir: [-ux, -uy], isPerp: false },
+        ];
+        for (const cand of candidateRays) {
+          const dot = (dx * cand.dir[0] + dy * cand.dir[1]) / len;
+          if (dot <= 0) continue;
+          const errRad = Math.acos(Math.max(-1, Math.min(1, dot)));
+          if (errRad < angleTolRad && (!bestRay || errRad < bestRay.errRad)) {
+            bestRay = { dir: cand.dir, isPerp: cand.isPerp, errRad };
+          }
+        }
+      }
+      if (bestRay) {
+        const rawProj = dx * bestRay.dir[0] + dy * bestRay.dir[1];
+        const snappedProj =
+          gridSnap && gridStepM > 0
+            ? Math.round(rawProj / gridStepM) * gridStepM
+            : rawProj;
+        const pt: Vec2 = [
+          rDec(anchor[0] + snappedProj * bestRay.dir[0], Math.max(rawDec, 3)),
+          rDec(anchor[1] + snappedProj * bestRay.dir[1], Math.max(rawDec, 3)),
+        ];
+        const label = bestRay.isPerp ? '⊥ 90°' : '0° Ext';
+        return {
+          point: pt,
+          guides: [{ kind: 'perp', from: anchor, to: pt, label }],
+          snappedAngleLabel: label,
+        };
+      }
+
+      // d) 45° diagonal snap
+      const angle = Math.atan2(dy, dx);
+      const step45 = Math.PI / 4;
+      const nearest = Math.round(angle / step45) * step45;
+      if (Math.abs(angle - nearest) < angleTolRad) {
+        const ux = Math.cos(nearest);
+        const uy = Math.sin(nearest);
+        const rawProj = dx * ux + dy * uy;
+        const snappedProj =
+          gridSnap && gridStepM > 0
+            ? Math.round(rawProj / gridStepM) * gridStepM
+            : rawProj;
+        const pt: Vec2 = [
+          rDec(anchor[0] + snappedProj * ux, Math.max(rawDec, 3)),
+          rDec(anchor[1] + snappedProj * uy, Math.max(rawDec, 3)),
+        ];
+        return {
+          point: pt,
+          guides: [{ kind: 'diag45', from: anchor, to: pt }],
+          snappedAngleLabel: '45°',
+        };
+      }
+    }
+  }
+
+  // 3. Free-angle / first-click corner alignment guides (when orthoSnap is on)
+  if (orthoSnap) {
+    const ax = findAxisAlign(raw[0], 0, null);
+    const ay = findAxisAlign(raw[1], 1, null);
+    const x = ax ? ax[0] : snapScalar(raw[0]);
+    const y = ay ? ay[1] : snapScalar(raw[1]);
+    const pt: Vec2 = [x, y];
+    const guides: SnapGuide[] = [];
+    if (ax) guides.push({ kind: 'align_x', from: ax, to: pt });
+    if (ay) guides.push({ kind: 'align_y', from: ay, to: pt });
+    return { point: pt, guides, snappedAngleLabel: null };
+  }
+
+  // 4. Plain grid snap or raw rounded coordinates
+  return {
+    point: [snapScalar(raw[0]), snapScalar(raw[1])],
+    guides: [],
+    snappedAngleLabel: null,
   };
 }

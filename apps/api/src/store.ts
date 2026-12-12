@@ -49,12 +49,26 @@ export interface SavedIntrinsicsSample {
   imageFile: string;
 }
 
+export interface SavedLandmarkCorrespondence {
+  id: string;
+  label: string;
+  point3d: [number, number, number];
+  imageNorm2d: [number, number];
+}
+
 export interface SavedExtrinsicsMeta {
-  method: 'corners' | 'board';
+  method: 'corners' | 'landmarks' | 'board';
   wall?: 'north_ymax' | 'south_y0' | 'west_x0' | 'east_xmax';
   wallId?: string;
   flipSide?: boolean;
   wallQuad?: Array<[number, number]>;
+  wallInsets?: {
+    leftM: number;
+    rightM: number;
+    topM: number;
+    bottomM: number;
+  };
+  landmarks?: SavedLandmarkCorrespondence[];
   updatedAt: string;
 }
 
@@ -986,11 +1000,13 @@ export class AppStore {
     payload: {
       previewJpegB64?: string;
       rawSnapshotJpegB64?: string;
-      method: 'corners' | 'board';
+      method: 'corners' | 'landmarks' | 'board';
       wall?: SavedExtrinsicsMeta['wall'];
       wallId?: string;
       flipSide?: boolean;
       wallQuad?: Array<[number, number]>;
+      wallInsets?: SavedExtrinsicsMeta['wallInsets'];
+      landmarks?: SavedLandmarkCorrespondence[];
     },
   ): void {
     const calDir = this.getCalibrationDir(calibrationId);
@@ -1019,6 +1035,8 @@ export class AppStore {
       wallId: payload.wallId ?? prevMeta?.wallId,
       flipSide: payload.flipSide ?? prevMeta?.flipSide,
       wallQuad: payload.wallQuad ?? prevMeta?.wallQuad,
+      wallInsets: payload.wallInsets ?? prevMeta?.wallInsets,
+      landmarks: payload.landmarks ?? prevMeta?.landmarks,
       updatedAt: new Date().toISOString(),
     };
     this.writeAtomicJson(metaPath, nextMeta);

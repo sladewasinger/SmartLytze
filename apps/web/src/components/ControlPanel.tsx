@@ -1,8 +1,16 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Hand, Mic, Pause, Play, RotateCcw, ShieldAlert } from 'lucide-react';
-import type { FloorConfig, LightActionMode, TelemetryFrame } from '@smartlytze/contracts';
+import { AlertTriangle, Hand, Mic, Pause, Play, RotateCcw, ShieldAlert, Volume2 } from 'lucide-react';
+import {
+  BEEP_SOUND_PRESETS,
+  type AudioTriggerMode,
+  type BeepSoundPreset,
+  type FloorConfig,
+  type LightActionMode,
+  type TelemetryFrame,
+} from '@smartlytze/contracts';
 import { apiUrl } from '../api';
 import { NumberInput } from './NumberInput';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface HaEvent {
   id: number;
@@ -70,8 +78,12 @@ export function ControlPanel({
 }: Props) {
   const [haEvents, setHaEvents] = useState<HaEvent[]>([]);
   const [floorAudio, setFloorAudio] = useState<FloorAudioSummary | null>(null);
+  const [beepingCue, setBeepingCue] = useState<'wake' | 'confirm' | null>(null);
+  const [beepNotice, setBeepNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const activeCam = floor.cameras.find((c) => c.id === selectedCameraId) ?? floor.cameras[0];
+  const rtspCam = (activeCam?.sourceType === 'rtsp' ? activeCam : floor.cameras.find((c) => c.sourceType === 'rtsp')) ?? null;
+  const activeBeepPreset: BeepSoundPreset = floor.speakerBeepPreset ?? 'classic';
 
   useEffect(() => {
     let cancelled = false;
@@ -140,6 +152,36 @@ export function ControlPanel({
     }
   };
 
+  const handlePreviewBeep = async (cue: 'wake' | 'confirm') => {
+    if (!rtspCam || activeBeepPreset === 'silent') return;
+    setBeepingCue(cue);
+    setBeepNotice(null);
+    try {
+      const res = await fetch(apiUrl(`/api/cameras/${encodeURIComponent(rtspCam.id)}/speaker/beep`), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cue, preset: activeBeepPreset, asyncPlay: false }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        const label = BEEP_SOUND_PRESETS.find((p) => p.value === activeBeepPreset)?.label ?? activeBeepPreset;
+        setBeepNotice({
+          ok: true,
+          text: `Played ${cue} (${label}) on ${rtspCam.name}`,
+        });
+      } else {
+        setBeepNotice({
+          ok: false,
+          text: data.error ?? data.detail ?? `Beep failed (HTTP ${res.status})`,
+        });
+      }
+    } catch (err) {
+      setBeepNotice({ ok: false, text: `Beep request failed: ${String(err)}` });
+    } finally {
+      setBeepingCue(null);
+    }
+  };
+
   const audioStatus = floorAudio?.cameras.find((c) => c.cameraId === activeCam?.id) ?? null;
   const activeSession = floorAudio?.activeSession ?? null;
   const topCandidate = liveTelemetry?.candidateScores?.[0];
@@ -188,7 +230,7 @@ export function ControlPanel({
           {clapGated
             ? floor.multiPointMode
               ? `Clap ${floor.clapCount}× to aim across multiple lights—each toggled light extends the window by +${floor.multiPointExtendSec}s and locks out until you lower your arm.`
-              : `Stays idle until you clap ${floor.clapCount}× (loudest mic on floor wins), then tracks your aim for ${floor.listenWindowSec}s.`
+              : `Stays idle until you ${floor.audioTriggerMode === 'snaps_and_claps' ? 'snap or clap' : 'clap'} ${floor.clapCount}× (loudest mic on floor wins), then tracks your aim for ${floor.listenWindowSec}s.`
             : 'Tracks your pointing continuously without clapping—great for checking aim while setting up.'}
         </div>
 
@@ -275,15 +317,15 @@ export function ControlPanel({
 
         <div className="grid-3">
           <label className="field">
-            Claps Needed
+            Claps / Snaps Needed
             <select
               value={floor.clapCount}
               onChange={(e) => onUpdateFloor({ clapCount: Number(e.target.value) })}
             >
-              <option value={2}>2 claps</option>
-              <option value={3}>3 claps</option>
-              <option value={4}>4 claps</option>
-              <option value={5}>5 claps</option>
+              <option value={2}>2 triggers</option>
+              <option value={3}>3 triggers</option>
+              <option value={4}>4 triggers</option>
+              <option value={5}>5 triggers</option>
             </select>
           </label>
           <label className="field">
@@ -312,6 +354,89 @@ export function ControlPanel({
           </label>
         </div>
 
+        <div className="grid-3">
+          <label className="field">
+            Trigger Sound
+            <select
+              value={floor.audioTriggerMode ?? 'snaps_and_claps'}
+              onChange={(e) =>
+                onUpdateFloor({ audioTriggerMode: e.target.value as AudioTriggerMode })
+              }
+            >
+              <option value="snaps_and_claps">Snaps &amp; Claps</option>
+              <option value="claps">Claps Only</option>
+            </select>
+          </label>
+          <label className="field">
+            Snap/Clap Sensitivity ({Math.round((floor.audioSensitivity ?? 0.65) * 100)}%)
+            <input
+              type="range"
+              min={0.1}
+              max={1.0}
+              step={0.05}
+              value={floor.audioSensitivity ?? 0.65}
+              onChange={(e) => onUpdateFloor({ audioSensitivity: Number(e.target.value) })}
+            />
+          </label>
+          <div className="field">
+            <span>Finger-Gun Fallback</span>
+            <ToggleSwitch
+              checked={floor.fingerGunFallback ?? true}
+              onChange={(v) => onUpdateFloor({ fingerGunFallback: v })}
+              offLabel="Arm Only"
+              onLabel="Finger-Gun"
+            />
+          </div>
+        </div>
+
+        <label className="field">
+          Camera Beep Sound
+          <div className="row">
+            <select
+              value={activeBeepPreset}
+              onChange={(e) => {
+                setBeepNotice(null);
+                onUpdateFloor({ speakerBeepPreset: e.target.value as BeepSoundPreset });
+              }}
+              style={{ flex: 1, minWidth: 0 }}
+            >
+              {BEEP_SOUND_PRESETS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+            {rtspCam && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={beepingCue !== null || activeBeepPreset === 'silent'}
+                  onClick={() => void handlePreviewBeep('wake')}
+                  title={`Test wake sound on ${rtspCam.name}`}
+                >
+                  <Volume2 size={14} /> {beepingCue === 'wake' ? 'Playing...' : 'Test Wake'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={beepingCue !== null || activeBeepPreset === 'silent'}
+                  onClick={() => void handlePreviewBeep('confirm')}
+                  title={`Test confirm sound on ${rtspCam.name}`}
+                >
+                  <Volume2 size={14} /> {beepingCue === 'confirm' ? 'Playing...' : 'Test Confirm'}
+                </button>
+              </>
+            )}
+          </div>
+        </label>
+
+        {beepNotice && (
+          <div className={`pill ${beepNotice.ok ? 'ok' : 'err'}`} style={{ borderRadius: 8, padding: '6px 10px' }}>
+            {beepNotice.text}
+          </div>
+        )}
+
         {floor.multiPointMode && (
           <label className="field">
             Chain Extension Per Light
@@ -328,7 +453,7 @@ export function ControlPanel({
         )}
 
         <div className="muted">
-          You can override the clap count or action for any individual light in the <b>Floor &amp; Lights</b> tab.
+          You can override the clap count, action, or confirm beep for any individual light in the <b>Floor &amp; Lights</b> tab.
         </div>
 
         <details>
@@ -462,8 +587,8 @@ export function ControlPanel({
         ) : (
           <div className="muted">
             {clapGated && !audioStatus?.inferenceActive && !activeSession
-              ? `Idle—clap ${floor.clapCount} times and point at a light.`
-              : 'Raise and extend either arm to point at a light.'}
+              ? `Idle—${floor.audioTriggerMode === 'snaps_and_claps' ? 'snap or clap' : 'clap'} ${floor.clapCount} times and point at a light.`
+              : 'Raise an arm (or point a finger-gun) toward a light.'}
           </div>
         )}
 

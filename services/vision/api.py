@@ -33,6 +33,7 @@ from charuco import (
     solve_extrinsics_from_board,
     solve_extrinsics_from_points,
 )
+from hands import HandFingerGunDetector, draw_hand_overlay, localize_finger_gun_ray
 from pose import (
     PoseEstimator,
     TemporalPoseFilter,
@@ -42,6 +43,7 @@ from pose import (
     select_pointing_arm,
     simulate_room_pose,
 )
+from speaker import VALID_BEEP_PRESETS, CameraSpeakerController
 
 DATA_DIR = os.environ.get("DATA_DIR", "./data")
 MODEL_DIR = os.path.join(DATA_DIR, "models")
@@ -51,9 +53,12 @@ registry_lock = threading.Lock()
 shutdown_event = threading.Event()
 streams: dict[str, CameraStream] = {}
 audio_monitors: dict[str, AudioMonitorThread] = {}
-audio_configs: dict[str, tuple[list[int], float]] = {}
+audio_configs: dict[str, tuple[list[int], float, str, float]] = {}
 pointing_configs: dict[str, tuple[float, float, float, float]] = {}
+prev_frames: dict[str, tuple[int, np.ndarray]] = {}
 pose_estimator = PoseEstimator(MODEL_DIR)
+hand_detector = HandFingerGunDetector(MODEL_DIR)
+speaker_ctrl = CameraSpeakerController()
 pose_filter = TemporalPoseFilter()
 
 
@@ -67,6 +72,12 @@ def _prewarm_pose_model() -> None:
         log.info("PoseLandmarker ready (%s)", st.get("modelVariant"))
     else:
         log.error("PoseLandmarker unavailable (%s): %s", st.get("modelVariant"), st.get("error"))
+    if not shutdown_event.is_set():
+        h_ok = hand_detector.ensure_loaded(allow_download=True)
+        if h_ok:
+            log.info("HandLandmarker ready")
+        else:
+            log.warning("HandLandmarker unavailable: %s", hand_detector.status().get("error"))
 
 
 @asynccontextmanager
@@ -84,11 +95,13 @@ async def lifespan(_app: FastAPI):
             mons = list(audio_monitors.values())
             streams.clear()
             audio_monitors.clear()
+            prev_frames.clear()
         for cam in cams:
             cam.stop()
         for mon in mons:
             mon.stop()
         pose_estimator.close_all()
+        hand_detector.close()
 
 
 app = FastAPI(title="SmartLytze Vision Worker", version="0.1.0", lifespan=lifespan)
@@ -184,6 +197,8 @@ class TelemetryStepRequest(BaseModel):
     calibration: dict[str, Any] | None = None
     inferenceEnabled: bool = True
     clapGated: bool = False
+    triggered: bool = False
+    fingerGunFallback: bool = True
     minElbowAngleDeg: float = Field(default=35.0, ge=0.0, le=170.0)
     minForearmPitchDeg: float = Field(default=-35.0, ge=-75.0, le=45.0)
     minForearmLengthM: float = Field(default=0.06, ge=0.01, le=0.30)
@@ -198,6 +213,7 @@ def health() -> dict[str, Any]:
         "ok": True,
         "cameras": {cid: cam.status() for cid, cam in cam_items},
         "poseModel": pose_estimator.status(),
+        "handModel": hand_detector.status(),
     }
 
 
@@ -245,7 +261,7 @@ def _create_audio_monitor(camera_id: str, stream_url: str | None, enabled: bool)
     mon = AudioMonitorThread(camera_id, stream_url if enabled else None, enabled=enabled)
     cfg = audio_configs.get(camera_id)
     if cfg:
-        mon.configure(cfg[0], cfg[1])
+        mon.configure(cfg[0], cfg[1], trigger_mode=cfg[2], sensitivity=cfg[3])
     return mon
 
 
@@ -293,6 +309,7 @@ def unregister_camera(camera_id: str) -> dict[str, Any]:
         cam = streams.pop(camera_id, None)
         mon = audio_monitors.pop(camera_id, None)
         audio_configs.pop(camera_id, None)
+        prev_frames.pop(camera_id, None)
     if cam:
         cam.stop()
     if mon:
@@ -325,6 +342,14 @@ def get_audio_status(camera_id: str) -> dict[str, Any]:
 class AudioConfigRequest(BaseModel):
     validClapCounts: list[int] = Field(default_factory=lambda: [3])
     listenWindowSec: float = Field(default=5.0, ge=2.0, le=15.0)
+    triggerMode: str = "snaps_and_claps"
+    sensitivity: float = Field(default=0.65, ge=0.1, le=1.0)
+
+
+class SpeakerBeepRequest(BaseModel):
+    cue: str = "wake"
+    preset: str = "classic"
+    asyncPlay: bool = True
 
 
 class TestClapRequest(BaseModel):
@@ -345,13 +370,61 @@ def get_all_audio_states() -> dict[str, Any]:
 
 @app.post("/cameras/{camera_id}/audio/config")
 def configure_audio(camera_id: str, req: AudioConfigRequest) -> dict[str, Any]:
+    mode = req.triggerMode if req.triggerMode in ("snaps_and_claps", "claps") else "snaps_and_claps"
     with registry_lock:
-        audio_configs[camera_id] = (list(req.validClapCounts), float(req.listenWindowSec))
+        audio_configs[camera_id] = (
+            list(req.validClapCounts),
+            float(req.listenWindowSec),
+            mode,
+            float(req.sensitivity),
+        )
         mon = audio_monitors.get(camera_id)
         if not mon:
             mon = AudioMonitorThread(camera_id, None, enabled=False)
             audio_monitors[camera_id] = mon
-    return mon.configure(req.validClapCounts, req.listenWindowSec)
+    return mon.configure(
+        req.validClapCounts,
+        req.listenWindowSec,
+        trigger_mode=mode,
+        sensitivity=req.sensitivity,
+    )
+
+
+@app.post("/cameras/{camera_id}/speaker/beep")
+def play_camera_beep(camera_id: str, req: SpeakerBeepRequest | None = None) -> dict[str, Any]:
+    body = req or SpeakerBeepRequest()
+    if body.cue not in ("wake", "confirm", "timeout"):
+        raise HTTPException(status_code=400, detail="cue must be wake, confirm, or timeout")
+    if body.preset not in VALID_BEEP_PRESETS:
+        raise HTTPException(status_code=400, detail=f"preset must be one of: {', '.join(VALID_BEEP_PRESETS)}")
+    with registry_lock:
+        cam = streams.get(camera_id)
+        mon = audio_monitors.get(camera_id)
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not registered")
+    if cam.source_type != "rtsp" or not cam.stream_url:
+        return {"ok": False, "cue": body.cue, "preset": body.preset, "error": "Camera is not an RTSP camera with a stream URL"}
+
+    def _mute_mic() -> None:
+        if mon:
+            mon.mute_for(1.35)
+
+    if body.asyncPlay:
+        speaker_ctrl.play_async(
+            camera_id,
+            cam.stream_url,
+            cue=body.cue,
+            before_play_cb=_mute_mic,
+            preset=body.preset,
+        )
+        return {"ok": True, "queued": True, "cue": body.cue, "preset": body.preset}
+    return speaker_ctrl.play_sync(
+        camera_id,
+        cam.stream_url,
+        cue=body.cue,
+        before_play_cb=_mute_mic,
+        preset=body.preset,
+    )
 
 
 @app.post("/cameras/{camera_id}/audio/test-clap")
@@ -439,7 +512,9 @@ def _render_overlay_frame(
             )
             frame = draw_pose_overlay(frame, sim_pose["imageLandmarks"], "POSE: SIMULATED", "right")
         elif seq > 0:
-            det_pose = pose_estimator.detect_image(frame, camera_id=cam.camera_id, frame_seq=seq)
+            det_pose = pose_estimator.detect_image(
+                frame, camera_id=cam.camera_id, frame_seq=seq, relaxed=True
+            )
             if det_pose:
                 with registry_lock:
                     min_el, min_pitch, min_vis, min_len = pointing_configs.get(
@@ -453,9 +528,19 @@ def _render_overlay_frame(
                     min_visibility=min_vis,
                     min_forearm_length_m=min_len,
                 )
+                fg_det = None
+                if not pt:
+                    hints = [
+                        (det_pose["imageLandmarks"][i][0], det_pose["imageLandmarks"][i][1])
+                        for i in (15, 16)
+                        if i < len(det_pose["imageLandmarks"]) and det_pose["imageLandmarks"][i][2] >= 0.25
+                    ]
+                    fg_det = hand_detector.detect_finger_gun(frame, wrist_hints=hints or None)
                 arm_label = (
                     f" | POINTING: {pt['arm'].upper()} ({pt['elbowAngleDeg']} deg)"
                     if pt
+                    else f" | FINGER-GUN ({fg_det['handedness']})"
+                    if fg_det
                     else " | ARMS RESTING"
                 )
                 frame = draw_pose_overlay(
@@ -464,9 +549,19 @@ def _render_overlay_frame(
                     f"POSE: LOCKED ({det_pose['poseConfidence']}){arm_label}",
                     pt["arm"] if pt else None,
                 )
+                if fg_det:
+                    frame = draw_hand_overlay(frame, fg_det["imageLandmarks"])
             else:
-                msg = _pose_unavailable_message(pose_estimator.status())
-                frame = draw_pose_overlay(frame, None, msg)
+                fg_det = hand_detector.detect_finger_gun(frame)
+                if fg_det:
+                    frame = draw_hand_overlay(
+                        frame,
+                        fg_det["imageLandmarks"],
+                        f"HAND: FINGER-GUN ({fg_det['handedness']})",
+                    )
+                else:
+                    msg = _pose_unavailable_message(pose_estimator.status())
+                    frame = draw_pose_overlay(frame, None, msg)
 
     if max_width is not None:
         h_f, w_f = frame.shape[:2]
@@ -751,22 +846,50 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
             "timestampMonotonicMs": ts_ms,
         }
 
-    det = pose_estimator.detect_image(frame, camera_id=cam.camera_id, frame_seq=seq)
+    with registry_lock:
+        prev_entry = prev_frames.get(cam.camera_id)
+        prev_bgr = prev_entry[1] if prev_entry and prev_entry[0] != seq else None
+        if prev_entry is None or prev_entry[0] != seq:
+            prev_frames[cam.camera_id] = (seq, frame)
+
+    cal = req.calibration
+    has_cal = bool(
+        cal and cal.get("extrinsics") and cal.get("cameraMatrix") and cal.get("distCoeffs") is not None
+    )
+
+    det = pose_estimator.detect_image(
+        frame, camera_id=cam.camera_id, frame_seq=seq, relaxed=True
+    )
     if not det:
+        fg_ray = None
+        if req.fingerGunFallback and has_cal and cal is not None:
+            fg = hand_detector.detect_finger_gun(frame, prev_bgr=prev_bgr)
+            if fg:
+                ext = cal["extrinsics"]
+                fg_loc = localize_finger_gun_ray(
+                    fg,
+                    cal["cameraMatrix"],
+                    cal["distCoeffs"],
+                    ext["roomToCameraR"],
+                    ext["roomToCameraT"],
+                )
+                fg_ray = {
+                    "origin": fg_loc["origin"],
+                    "direction": fg_loc["direction"],
+                }
         return {
             "imageLandmarks": None,
             "hipRelativeLandmarks": None,
             "roomSpaceLandmarks": None,
             "poseConfidence": None,
-            "localizationMethod": "none",
-            "pointingRay": None,
+            "localizationMethod": "hand_finger_gun" if fg_ray else "none",
+            "pointingRay": fg_ray,
             "activeClapCount": active_clap_count,
             "frameSeq": seq,
             "timestampMonotonicMs": ts_ms,
         }
 
-    cal = req.calibration
-    if cal and cal.get("extrinsics") and cal.get("cameraMatrix") and cal.get("distCoeffs") is not None:
+    if has_cal and cal is not None:
         ext = cal["extrinsics"]
         room_lms, method = floor_anchor_localize(
             det["imageLandmarks"],
@@ -805,6 +928,35 @@ def api_telemetry_step(req: TelemetryStepRequest) -> dict[str, Any]:
         min_visibility=req.minArmVisibility,
         min_forearm_length_m=req.minForearmLengthM,
     )
+
+    if pointing is None and req.fingerGunFallback and has_cal and cal is not None:
+        wrist_hints = [
+            (det["imageLandmarks"][i][0], det["imageLandmarks"][i][1])
+            for i in (15, 16)
+            if i < len(det["imageLandmarks"]) and det["imageLandmarks"][i][2] >= 0.25
+        ]
+        fg = hand_detector.detect_finger_gun(
+            frame, prev_bgr=prev_bgr, wrist_hints=wrist_hints or None
+        )
+        if fg:
+            ext = cal["extrinsics"]
+            fg_loc = localize_finger_gun_ray(
+                fg,
+                cal["cameraMatrix"],
+                cal["distCoeffs"],
+                ext["roomToCameraR"],
+                ext["roomToCameraT"],
+                pose_room_landmarks=room_lms,
+                pose_image_landmarks=det["imageLandmarks"],
+            )
+            pointing = {
+                "arm": "finger_gun",
+                "origin": fg_loc["origin"],
+                "direction": fg_loc["direction"],
+            }
+            if not fg_loc.get("anchoredToPose"):
+                method = "hand_finger_gun"
+
     smoothed_lms, smoothed_pointing = pose_filter.smooth(
         cam.camera_id, room_lms, pointing, time.monotonic()
     )

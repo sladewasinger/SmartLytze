@@ -1,6 +1,6 @@
 # Home Assistant Add-on Dockerfile
 # Expects the repository root as build context (see ha-addon/README.md).
-ARG BUILD_FROM=python:3.12-slim-bookworm
+ARG BUILD_FROM=python:3.11-slim-bookworm
 
 FROM node:22.14-bookworm-slim AS web_api_build
 WORKDIR /app

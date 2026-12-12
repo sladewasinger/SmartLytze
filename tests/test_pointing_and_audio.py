@@ -455,3 +455,318 @@ def test_pose_unavailable_message_variants():
         )
         == "POSE: READY (no person detected)"
     )
+
+
+def test_finger_snap_high_frequency_rolling_burst_and_mute():
+    det = ThreeClapDetector(ClapConfig(sample_rate=16000, chunk_samples=320))
+    det.configure([2], 5.0, trigger_mode="snaps_and_claps", sensitivity=0.65)
+    rng = np.random.default_rng(2026)
+
+    # Warm up noise floor with quiet room noise
+    t = 0.0
+    for _ in range(30):
+        det.process_pcm(rng.normal(0.0, 0.004, size=320).astype(np.float32), t)
+        t += 0.02
+
+    # Low-frequency steady speech/TV rumble (~200 Hz) should NOT trigger snap detector
+    for _ in range(40):
+        s_t = np.arange(320, dtype=np.float32) / 16000.0
+        rumble = (0.018 * np.sin(2.0 * np.pi * 200.0 * s_t)).astype(np.float32)
+        assert det.process_pcm(rumble, t) is False
+        t += 0.02
+
+    # Two sharp 5ms (80-sample) high-frequency 3.2kHz finger snaps 0.30s apart -> immediate rolling trigger
+    def _make_snap_chunk() -> np.ndarray:
+        chunk = rng.normal(0.0, 0.003, size=320).astype(np.float32)
+        snap_t = np.arange(80, dtype=np.float32) / 16000.0
+        env = np.hanning(80).astype(np.float32)
+        chunk[80:160] += 0.14 * env * np.sin(2.0 * np.pi * 3200.0 * snap_t)
+        return chunk
+
+    assert det.process_pcm(_make_snap_chunk(), t) is False
+    t += 0.02
+    for _ in range(14):
+        assert det.process_pcm(rng.normal(0.0, 0.003, size=320).astype(np.float32), t) is False
+        t += 0.02
+
+    assert det.process_pcm(_make_snap_chunk(), t) is True
+    assert det.is_inference_active(t) is True
+
+    # Muting during speaker chime playback suppresses detection
+    det.consume_window()
+    det.mute_for(0.75, t + 4.0)
+    t_muted = t + 4.1
+    assert det.process_pcm(_make_snap_chunk(), t_muted) is False
+    assert det.status(t_muted)["muted"] is True
+
+
+def test_horizontal_couch_pose_accepted_relaxed_and_localized_without_floor_anchor():
+    from pose import _is_plausible_human_pose
+
+    # Person lying horizontally on couch (shoulders & hips at same Y, face + one arm visible)
+    couch_2d = [[0.0, 0.0, 0.05] for _ in range(33)]
+    couch_2d[0] = [420.0, 520.0, 0.85]   # nose
+    couch_2d[11] = [510.0, 540.0, 0.88]  # shoulder
+    couch_2d[13] = [560.0, 490.0, 0.80]  # elbow raised
+    couch_2d[15] = [620.0, 440.0, 0.78]  # wrist pointing
+    couch_2d[23] = [800.0, 545.0, 0.65]  # hip horizontal with shoulder
+
+    assert _is_plausible_human_pose(couch_2d, 1280, 720, relaxed=False) is False
+    assert _is_plausible_human_pose(couch_2d, 1280, 720, relaxed=True) is True
+
+    # Even if feet happen to appear in frame while horizontal on couch, skip Z=0 floor anchor
+    import cv2
+
+    cam_pos = np.array([2.4, 0.2, 2.0])
+    target = np.array([2.4, 3.0, 0.8])
+    R, t_vec = look_at_room_to_camera(cam_pos, target)
+    K, dist = default_sim_intrinsics(1280, 720)
+
+    # Reclined torso along +X at Z=0.75m (couch height)
+    cam_rel = np.zeros((33, 3), dtype=np.float64)
+    cam_rel[0] = [-0.65, -0.10, 0.0]
+    cam_rel[7] = [-0.65, -0.15, 0.06]
+    cam_rel[8] = [-0.65, -0.15, -0.06]
+    cam_rel[11] = [-0.40, -0.05, 0.16]
+    cam_rel[12] = [-0.40, -0.05, -0.16]
+    cam_rel[14] = [-0.35, -0.30, -0.18]
+    cam_rel[16] = [-0.30, -0.52, -0.20]
+    cam_rel[23] = [0.0, 0.0, 0.12]
+    cam_rel[24] = [0.0, 0.0, -0.12]
+
+    rvec, _ = cv2.Rodrigues(R)
+    true_room = (R.T @ cam_rel.T).T + np.array([2.4, 2.6, 0.75])
+    proj, _ = cv2.projectPoints(true_room, rvec, t_vec, K, dist)
+    img_lms = []
+    for i, (x, y) in enumerate(proj.reshape(-1, 2)):
+        vis = 0.85 if i in (0, 7, 8, 11, 12, 14, 16, 23, 24) else 0.05
+        img_lms.append([float(x), float(y), vis])
+
+    room_lms, method = floor_anchor_localize(
+        img_lms,
+        cam_rel.tolist(),
+        K.tolist(),
+        dist.tolist(),
+        R.tolist(),
+        t_vec.tolist(),
+        room_dimensions=[4.8, 3.9, 2.5],
+    )
+    assert method == "pnp_fallback"
+    assert abs(room_lms[12][2] - 0.80) < 0.45
+
+    # With < 6 PnP joints (only head + one arm visible), upper_body_scale kicks in
+    sparse_lms = [
+        [p[0], p[1], p[2] if i in (0, 12, 14, 16) else 0.05]
+        for i, p in enumerate(img_lms)
+    ]
+    sparse_room, sparse_method = floor_anchor_localize(
+        sparse_lms,
+        cam_rel.tolist(),
+        K.tolist(),
+        dist.tolist(),
+        R.tolist(),
+        t_vec.tolist(),
+        room_dimensions=[4.8, 3.9, 2.5],
+    )
+    assert sparse_method == "upper_body_scale"
+    assert 0.2 <= sparse_room[12][2] <= 1.8
+
+
+def test_finger_gun_classifier_and_3d_ray_localization():
+    from hands import classify_finger_gun, localize_finger_gun_ray
+
+    # Finger-gun hand in camera world coordinates: wrist at origin, index pointing forward/up (-Y, -Z)
+    fg_world = [[0.0, 0.0, 0.0] for _ in range(21)]
+    fg_world[5] = [0.02, -0.08, 0.0]
+    fg_world[6] = [0.02, -0.11, -0.02]
+    fg_world[7] = [0.02, -0.14, -0.04]
+    fg_world[8] = [0.02, -0.17, -0.06]
+    # Middle, ring, pinky curled back toward palm
+    for mcp, pip, tip, x_off in ((9, 10, 12, 0.0), (13, 14, 16, -0.02), (17, 18, 20, -0.04)):
+        fg_world[mcp] = [x_off, -0.085, 0.0]
+        fg_world[pip] = [x_off, -0.095, -0.01]
+        fg_world[tip] = [x_off, -0.055, 0.01]
+
+    fg_img = [[640.0 + p[0] * 400.0, 360.0 + p[1] * 400.0, 1.0] for p in fg_world]
+    det = classify_finger_gun(fg_img, fg_world, handedness="Right")
+    assert det is not None
+    assert det["isFingerGun"] is True
+    assert det["curledFingers"] == 3
+
+    # Open palm (all fingers extended) should be rejected
+    open_world = [list(p) for p in fg_world]
+    for mcp, pip, tip, x_off in ((9, 10, 12, 0.0), (13, 14, 16, -0.02), (17, 18, 20, -0.04)):
+        open_world[pip] = [x_off, -0.12, -0.02]
+        open_world[tip] = [x_off, -0.17, -0.05]
+    assert classify_finger_gun(fg_img, open_world) is None
+
+    # Closed fist (index curled too) should be rejected
+    fist_world = [list(p) for p in fg_world]
+    fist_world[6] = [0.02, -0.095, -0.01]
+    fist_world[8] = [0.02, -0.055, 0.01]
+    assert classify_finger_gun(fg_img, fist_world) is None
+
+    # Localize ray: (a) anchored to pose wrist, (b) monocular palm-scale fallback
+    cam_pos = np.array([2.4, 0.2, 2.0])
+    target = np.array([2.4, 3.0, 1.0])
+    R, t_vec = look_at_room_to_camera(cam_pos, target)
+    K, dist = default_sim_intrinsics(1280, 720)
+
+    pose_room = [[2.4, 2.5, 1.1] for _ in range(33)]
+    pose_img = [[0.0, 0.0, 0.1] for _ in range(33)]
+    pose_img[16] = [fg_img[0][0] + 10.0, fg_img[0][1] - 5.0, 0.9]
+    anchored = localize_finger_gun_ray(
+        det,
+        K.tolist(),
+        dist.tolist(),
+        R.tolist(),
+        t_vec.tolist(),
+        pose_room_landmarks=pose_room,
+        pose_image_landmarks=pose_img,
+    )
+    assert anchored["anchoredToPose"] is True
+    assert anchored["origin"] == [2.4, 2.5, 1.1]
+    assert anchored["direction"][2] > 0.2  # pointing upward in room Z-up
+
+    unanchored = localize_finger_gun_ray(
+        det, K.tolist(), dist.tolist(), R.tolist(), t_vec.tolist()
+    )
+    assert unanchored["anchoredToPose"] is False
+    assert unanchored["localizationMethod"] == "hand_finger_gun"
+    assert len(unanchored["origin"]) == 3
+
+
+def test_speaker_chime_synthesis_g711_and_backchannel_sdp():
+    from speaker import encode_alaw, encode_ulaw, parse_backchannel_sdp, synthesize_chime_pcm
+
+    for cue in ("wake", "confirm", "timeout"):
+        pcm = synthesize_chime_pcm(cue, sample_rate=8000)
+        assert pcm.dtype == np.int16
+        assert pcm.size > 800
+        ulaw = encode_ulaw(pcm)
+        alaw = encode_alaw(pcm)
+        assert len(ulaw) == pcm.size
+        assert len(alaw) == pcm.size
+
+    sdp = "\r\n".join([
+        "v=0",
+        "o=- 0 0 IN IP4 192.168.1.50",
+        "s=Thingino RTSP",
+        "m=video 0 RTP/AVP 96",
+        "a=control:track1",
+        "m=audio 0 RTP/AVP 8",
+        "a=rtpmap:8 PCMA/8000",
+        "a=recvonly",
+        "a=control:track2",
+        "m=audio 0 RTP/AVP 0 8",
+        "a=rtpmap:0 PCMU/8000",
+        "a=rtpmap:8 PCMA/8000",
+        "a=sendonly",
+        "a=control:track3",
+    ])
+    parsed = parse_backchannel_sdp(sdp, "rtsp://192.168.1.50:554/ch0")
+    assert parsed is not None
+    assert parsed["controlUrl"] == "rtsp://192.168.1.50:554/ch0/track3"
+    assert parsed["codec"] == "PCMU"
+    assert parsed["payloadType"] == 0
+    assert parsed["sampleRate"] == 8000
+
+
+def test_speaker_chime_presets_and_silent_mode():
+    from speaker import (
+        VALID_BEEP_PRESETS,
+        encode_alaw,
+        encode_ulaw,
+        play_rtsp_backchannel_chime,
+        synthesize_chime_pcm,
+    )
+
+    for preset in VALID_BEEP_PRESETS:
+        for cue in ("wake", "confirm", "timeout"):
+            pcm = synthesize_chime_pcm(cue, sample_rate=8000, preset=preset)
+            assert pcm.dtype == np.int16
+            if preset == "silent":
+                assert pcm.size == 0
+            else:
+                assert pcm.size > 200
+                assert int(np.max(np.abs(pcm))) > 500
+                assert len(encode_ulaw(pcm)) == pcm.size
+                assert len(encode_alaw(pcm)) == pcm.size
+
+    silent_res = play_rtsp_backchannel_chime(
+        "rtsp://user:pass@127.0.0.1:554/ch0",
+        cue="confirm",
+        preset="silent",
+    )
+    assert silent_res["ok"] is True
+    assert silent_res["preset"] == "silent"
+    assert silent_res["skipped"] is True
+
+
+def test_speaker_padding_digest_nc_interleaved_and_retry(monkeypatch):
+    import speaker
+    from speaker import CameraSpeakerController, _build_auth_header, parse_interleaved_channel, synthesize_chime_pcm
+
+    pcm = synthesize_chime_pcm("wake", sample_rate=8000, preset="classic", leading_silence_sec=0.14, trailing_silence_sec=0.28)
+    lead_samples = int(round(8000 * 0.14))
+    trail_samples = int(round(8000 * 0.28))
+    assert np.all(pcm[:lead_samples] == 0)
+    assert np.all(pcm[-trail_samples:] == 0)
+    assert int(np.max(np.abs(pcm[lead_samples:-trail_samples]))) > 500
+
+    assert parse_interleaved_channel("RTP/AVP/TCP;unicast;interleaved=2-3") == 2
+    assert parse_interleaved_channel("RTP/AVP/TCP;unicast;interleaved=4") == 4
+    assert parse_interleaved_channel("RTP/AVP;unicast;client_port=5000-5001") == 0
+
+    auth1 = _build_auth_header(
+        "DESCRIBE",
+        "rtsp://192.168.1.50/ch0",
+        "admin",
+        "secret",
+        'Digest realm="cam", nonce="abc123", qop="auth"',
+        nc=1,
+        cnonce="deadbeef",
+    )
+    auth2 = _build_auth_header(
+        "SETUP",
+        "rtsp://192.168.1.50/ch0/track3",
+        "admin",
+        "secret",
+        'Digest realm="cam", nonce="abc123", qop="auth"',
+        nc=2,
+        cnonce="deadbeef",
+    )
+    assert auth1 is not None and "nc=00000001" in auth1
+    assert auth2 is not None and "nc=00000002" in auth2
+
+    # Retry once on transient failure, do not retry on permanent failure
+    calls = {"count": 0, "mutes": 0}
+
+    def fake_play_transient(url, cue="wake", timeout_sec=3.0, preset="classic"):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return {"ok": False, "cue": cue, "preset": preset, "error": "busy", "retryable": True}
+        return {"ok": True, "cue": cue, "preset": preset}
+
+    monkeypatch.setattr(speaker, "play_rtsp_backchannel_chime", fake_play_transient)
+    ctrl = CameraSpeakerController()
+    res = ctrl.play_sync(
+        "cam-1",
+        "rtsp://192.168.1.50:554/ch0",
+        cue="wake",
+        before_play_cb=lambda: calls.__setitem__("mutes", calls["mutes"] + 1),
+    )
+    assert res["ok"] is True
+    assert calls["count"] == 2
+    assert calls["mutes"] == 2
+
+    perm_calls = {"count": 0}
+
+    def fake_play_perm(url, cue="wake", timeout_sec=3.0, preset="classic"):
+        perm_calls["count"] += 1
+        return {"ok": False, "cue": cue, "preset": preset, "error": "no backchannel", "retryable": False}
+
+    monkeypatch.setattr(speaker, "play_rtsp_backchannel_chime", fake_play_perm)
+    res_perm = ctrl.play_sync("cam-2", "rtsp://192.168.1.50:554/ch0", cue="wake")
+    assert res_perm["ok"] is False
+    assert perm_calls["count"] == 1

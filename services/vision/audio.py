@@ -24,17 +24,26 @@ class ClapConfig:
     required_claps: int = 3
     cooldown_sec: float = 3.5
     inference_window_sec: float = 5.0
+    trigger_mode: str = "snaps_and_claps"
+    sensitivity: float = 0.65
 
 
 class ThreeClapDetector:
-    """Adaptive noise-floor transient detector supporting configurable clap counts & window."""
+    """Adaptive noise-floor clap & high-frequency finger-snap detector with rolling burst support."""
 
     def __init__(self, config: ClapConfig | None = None):
         self.cfg = config or ClapConfig()
         self._valid_counts: list[int] = [self.cfg.required_claps]
         self._burst_settle_sec: float = 0.55
+        self._trigger_mode: str = (
+            self.cfg.trigger_mode if self.cfg.trigger_mode in ("snaps_and_claps", "claps") else "snaps_and_claps"
+        )
+        self._sensitivity: float = max(0.1, min(1.0, float(self.cfg.sensitivity)))
         self._noise_floor: float = 0.008
         self._prev_rms: float = 0.008
+        self._hf_noise_floor: float = 0.005
+        self._hf_env: float = 0.005
+        self._muted_until_ts: float = 0.0
         self._clap_times: deque[float] = deque(maxlen=8)
         self._clap_snrs: deque[float] = deque(maxlen=8)
         self._last_clap_ts: float = -999.0
@@ -46,11 +55,27 @@ class ThreeClapDetector:
         self._latest_rms_db: float = -90.0
         self._trigger_count: int = 0
 
-    def configure(self, valid_counts: list[int], listen_window_sec: float) -> None:
+    def configure(
+        self,
+        valid_counts: list[int],
+        listen_window_sec: float,
+        trigger_mode: str | None = None,
+        sensitivity: float | None = None,
+    ) -> None:
         cleaned = sorted({max(2, min(5, int(c))) for c in valid_counts})
         self._valid_counts = cleaned or [3]
         self.cfg.required_claps = self._valid_counts[0]
         self.cfg.inference_window_sec = max(2.0, min(15.0, float(listen_window_sec)))
+        if trigger_mode is not None and trigger_mode in ("snaps_and_claps", "claps"):
+            self._trigger_mode = trigger_mode
+        if sensitivity is not None:
+            self._sensitivity = max(0.1, min(1.0, float(sensitivity)))
+
+    def mute_for(self, duration_sec: float, now_sec: float) -> None:
+        """Temporarily suppress detection & noise-floor updates (e.g. while camera speaker chimes)."""
+        self._muted_until_ts = max(self._muted_until_ts, now_sec + max(0.0, float(duration_sec)))
+        self._clap_times.clear()
+        self._clap_snrs.clear()
 
     def _fire_trigger(self, count: int, now_sec: float, snr_samples: list[float] | None = None) -> bool:
         if (now_sec - self._last_trigger_ts) < self.cfg.cooldown_sec:
@@ -81,29 +106,67 @@ class ThreeClapDetector:
         return False
 
     def process_pcm(self, pcm_float: np.ndarray, now_sec: float) -> bool:
-        """Process one mono float32 chunk in [-1, 1]. Returns True when a clap sequence fires."""
+        """Process one mono float32 chunk in [-1, 1]. Returns True when a snap/clap sequence fires."""
         if pcm_float.size == 0:
             return False
 
         rms = float(np.sqrt(np.mean(pcm_float * pcm_float)))
         self._latest_rms_db = round(20.0 * math.log10(max(rms, 1e-6)), 1)
 
-        threshold = max(self.cfg.min_rms, self._noise_floor * self.cfg.peak_to_floor_ratio)
+        if now_sec < self._muted_until_ts:
+            self._prev_rms = rms
+            return False
+
+        scale = 1.0 + (0.65 - self._sensitivity) * 0.9
+        threshold = max(
+            self.cfg.min_rms * scale,
+            self._noise_floor * self.cfg.peak_to_floor_ratio * scale,
+        )
         # Compare against actual previous RMS (and noise floor) so steady loud sounds never look like sharp attacks
         baseline = max(self._prev_rms, self._noise_floor)
-        is_sharp_attack = rms > baseline * self.cfg.attack_ratio
+        is_clap = (rms >= threshold) and (rms > baseline * self.cfg.attack_ratio)
+
+        # High-frequency sub-frame snap detector (isolates 2-7 kHz short finger-snap transients)
+        hf_chunk_rms = 0.0
+        hf_sub_rms = 0.0
+        hf_thresh = 1.0
+        is_snap = False
+        if self._trigger_mode == "snaps_and_claps" and pcm_float.size >= 8:
+            hp = pcm_float[1:] - 0.85 * pcm_float[:-1]
+            hf_chunk_rms = float(np.sqrt(np.mean(hp * hp)))
+            sub_len = max(2, hp.size // 4)
+            hf_sub_rms = max(
+                float(np.sqrt(np.mean(hp[k * sub_len : (k + 1) * sub_len] ** 2)))
+                for k in range(4)
+                if k * sub_len < hp.size
+            )
+            hf_peak = float(np.max(np.abs(hp)))
+            crest = hf_peak / max(rms, 1e-5)
+
+            t_sens = (self._sensitivity - 0.1) / 0.9
+            hf_min_rms = 0.028 - t_sens * 0.020
+            hf_ratio = 4.2 - t_sens * 1.8
+            hf_thresh = max(hf_min_rms, self._hf_noise_floor * hf_ratio)
+            hf_baseline = max(self._hf_env, self._hf_noise_floor)
+            is_snap = (
+                hf_sub_rms >= hf_thresh
+                and hf_sub_rms > hf_baseline * 1.65
+                and crest >= 2.2
+            )
 
         triggered = False
         max_target = max(self._valid_counts)
         in_refractory = (now_sec - self._last_clap_ts) < self.cfg.min_gap_sec
 
-        if rms >= threshold and is_sharp_attack and not in_refractory:
+        if (is_clap or is_snap) and not in_refractory:
             self._last_clap_ts = now_sec
             if self._clap_times and (now_sec - self._clap_times[-1]) > self.cfg.max_gap_sec:
                 self._clap_times.clear()
                 self._clap_snrs.clear()
             self._clap_times.append(now_sec)
-            self._clap_snrs.append(rms / max(self._noise_floor, 1e-4))
+            clap_snr = rms / max(self._noise_floor, 1e-4)
+            snap_snr = hf_sub_rms / max(self._hf_noise_floor, 1e-4)
+            self._clap_snrs.append(max(clap_snr, snap_snr))
 
             if len(self._clap_times) >= max_target:
                 recent = list(self._clap_times)[-max_target:]
@@ -112,13 +175,27 @@ class ThreeClapDetector:
                 if (recent[-1] - recent[0]) <= max_total_span:
                     triggered = self._fire_trigger(max_target, now_sec, recent_snrs)
         else:
-            triggered = self._check_settled_burst(now_sec)
-            # Freeze noise-floor adaptation during clap echo tails or above-threshold spikes
+            if len(self._valid_counts) > 1:
+                triggered = self._check_settled_burst(now_sec)
+            elif self._clap_times and (now_sec - self._clap_times[-1]) > self.cfg.max_gap_sec:
+                self._clap_times.clear()
+                self._clap_snrs.clear()
+
+            # Freeze noise-floor adaptation during echo tails or above-threshold spikes
             if not in_refractory and rms < threshold:
                 alpha = 0.04 if rms > self._noise_floor else 0.08
                 self._noise_floor = (1.0 - alpha) * self._noise_floor + alpha * rms
+            if (
+                self._trigger_mode == "snaps_and_claps"
+                and not in_refractory
+                and hf_sub_rms < hf_thresh
+            ):
+                hf_alpha = 0.04 if hf_sub_rms > self._hf_noise_floor else 0.08
+                self._hf_noise_floor = (1.0 - hf_alpha) * self._hf_noise_floor + hf_alpha * hf_sub_rms
 
         self._prev_rms = rms
+        if self._trigger_mode == "snaps_and_claps":
+            self._hf_env = max(hf_chunk_rms, self._hf_env * 0.88)
         return triggered
 
     def trigger_manual_test(self, now_sec: float, clap_count: int | None = None, snr: float = 10.0) -> None:
@@ -174,6 +251,9 @@ class ThreeClapDetector:
             "lastTriggerWallTs": self._last_trigger_wall_ts,
             "inferenceActive": active,
             "activeRemainingSec": round(max(0.0, self._active_until_ts - now_sec), 2),
+            "triggerMode": self._trigger_mode,
+            "sensitivity": round(self._sensitivity, 2),
+            "muted": now_sec < self._muted_until_ts,
         }
 
 
@@ -319,10 +399,26 @@ class AudioMonitorThread:
             self._running = False
             self._connected = False
 
-    def configure(self, valid_counts: list[int], listen_window_sec: float) -> dict[str, Any]:
+    def configure(
+        self,
+        valid_counts: list[int],
+        listen_window_sec: float,
+        trigger_mode: str | None = None,
+        sensitivity: float | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            self.detector.configure(valid_counts, listen_window_sec)
+            self.detector.configure(
+                valid_counts,
+                listen_window_sec,
+                trigger_mode=trigger_mode,
+                sensitivity=sensitivity,
+            )
         return self.status()
+
+    def mute_for(self, duration_sec: float = 0.75) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self.detector.mute_for(duration_sec, now)
 
     def trigger_test(self, clap_count: int | None = None, snr: float = 10.0) -> dict[str, Any]:
         now = time.monotonic()
